@@ -376,7 +376,7 @@ HELP_TEXT = (
     "`/vip_grant` ให้ VIP · `/donate_top` อันดับผู้โดเนท · `/menu` เมนูร้าน\n\n"
     "**🧰 อื่น ๆ**\n"
     "`/summary` สรุปยอด · `/cutoff` ตัดรอบ · `/attendance_fix` แก้เวลาเข้างาน · `/attendance_report` ชั่วโมงงาน\n"
-    "`/staff_today` มาทำงานวันนี้ · `/daily_checkin` เช็คชื่อประชุม/อีเวนต์\n"
+    "`/on_duty` มาทำงานวันนี้ · `/daily_checkin` เช็คชื่อประชุม/อีเวนต์\n"
     "`/sheets_format` จัดรูปแบบชีต · `/health` สถานะระบบ · `/reload_config` โหลด config"
 )
 
@@ -406,7 +406,7 @@ class AdminPanel(discord.ui.View):
 
     @discord.ui.button(label="มาทำงานวันนี้", emoji="🟢", style=discord.ButtonStyle.secondary, custom_id="olp:admin:on_duty", row=0)
     async def on_duty(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        embed = await interaction.client.get_cog("AttendanceCog").today_embed(private=True)
+        embed = await interaction.client.get_cog("AttendanceCog").today_embed()
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @discord.ui.button(label="Top Donate", emoji="🏆", style=discord.ButtonStyle.secondary, custom_id="olp:admin:donate_top", row=0)
@@ -521,7 +521,7 @@ class AdminPanelCog(commands.Cog):
                 ("📊 ดูข้อมูล", [
                     ("📊 สรุปยอดรอบนี้", "ยอดวันนี้ + รอบนี้ · ยอดโอนพนักงานพร้อมเลขบัญชี"),
                     ("🕒 ชั่วโมงงาน", "ชั่วโมงสะสมของพนักงานรอบนี้"),
-                    ("🟢 มาทำงานวันนี้", "ใครเข้างาน รับงานแบบไหน และไม่รับใคร"),
+                    ("🟢 มาทำงานวันนี้", "ใครเข้างานแล้วบ้าง และเข้ากี่โมง"),
                     ("🏆 Top Donate", "อันดับผู้โดเนทของเดือนนี้"),
                 ]),
                 ("🧰 จัดการ", [

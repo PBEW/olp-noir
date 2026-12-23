@@ -1,11 +1,10 @@
-"""ระบบเข้างานพนักงาน: ฟอร์มเข้างาน (งานที่รับวันนี้ / คนที่ไม่รับ), Role On Duty, ตัดออกงานอัตโนมัติ, สรุปชั่วโมง
+"""ระบบเข้างานพนักงาน: กดเข้างานครั้งเดียว (เช็คชื่อ), Role On Duty, ตัดออกงานอัตโนมัติ, สรุปชั่วโมง
 
 ไม่มีปุ่มออกงาน — บอทปิดการลงเวลาของทุกคนให้เองตอน attendance.cutoff_hour:cutoff_minute (ค่าเริ่มต้น 01:00)
 """
 from __future__ import annotations
 
 import datetime as dt
-import json
 import logging
 from collections import defaultdict
 
@@ -25,7 +24,6 @@ from core.utils import (
     fmt_time,
     from_iso,
     is_admin,
-    is_reception,
     now_utc,
     parse_start_time,
     purge_old_panels,
@@ -49,120 +47,6 @@ def parse_past_time(raw: str, tz) -> dt.datetime:
     if value > now + dt.timedelta(minutes=1):
         raise TimeParseError("เวลาที่ระบุอยู่ในอนาคต")
     return value
-
-
-# ------------------------------------------------- งานที่รับวันนี้ (prefs)
-DEFAULT_ACCEPT_OPTIONS = [
-    {"key": "vip_room", "label": "ERP", "emoji": "🔥"},
-    {"key": "normal_room", "label": "ห้อง Private / VVIP", "emoji": "🚪"},
-    {"key": "chill", "label": "เดท · คุย · ถ่ายรูป · ดูดวง", "emoji": "☕"},
-    {"key": "group_vip", "label": "รับลูกค้าหลายคนในห้อง ERP", "emoji": "👥", "default": False},
-]
-
-
-def accept_options(cfg) -> list[dict]:
-    return list(cfg.get("attendance.accept_options") or DEFAULT_ACCEPT_OPTIONS)
-
-
-def accept_label(cfg, key: str) -> str:
-    opt = next((o for o in accept_options(cfg) if o["key"] == key), None)
-    return f"{opt.get('emoji', '')} {opt['label']}".strip() if opt else key
-
-
-def load_prefs(row: dict | None) -> dict:
-    """prefs ของการเข้างาน 1 รายการ: {accepts: [key], avoid_ids: [user_id], avoid_text: str}"""
-    raw = (row or {}).get("prefs")
-    data = json.loads(raw) if raw else {}
-    return {
-        "accepts": list(data.get("accepts") or []),
-        "avoid_ids": [int(x) for x in data.get("avoid_ids") or []],
-        "avoid_text": str(data.get("avoid_text") or ""),
-    }
-
-
-def format_prefs(cfg, prefs: dict, *, private: bool) -> str:
-    """ข้อความสรุปงานที่รับ — private=True แสดงรายชื่อคนที่ไม่รับด้วย (เฉพาะแอดมิน/รีเซปชั่น/คนกดเอง)"""
-    accepts = " · ".join(accept_label(cfg, k) for k in prefs["accepts"]) or "ไม่ได้ระบุ"
-    text = f"รับ: {accepts}"
-    if private and (prefs["avoid_ids"] or prefs["avoid_text"]):
-        avoid = " ".join(f"<@{uid}>" for uid in prefs["avoid_ids"])
-        if prefs["avoid_text"]:
-            avoid = f"{avoid} {prefs['avoid_text']}".strip()
-        text += f"\n　⛔ ไม่รับ: {avoid}"
-    return text
-
-
-class AvoidNoteModal(discord.ui.Modal, title="ยืนยันเข้างาน"):
-    avoid_text = discord.ui.TextInput(
-        label="คนที่ไม่เข้าห้องด้วย (ไม่บังคับ)",
-        placeholder="พิมพ์ชื่อคนที่ไม่รับวันนี้ หรือหมายเหตุถึงแอดมิน",
-        style=discord.TextStyle.paragraph,
-        required=False,
-        max_length=300,
-    )
-
-    def __init__(self, view: "ClockInView") -> None:
-        super().__init__()
-        self.view = view
-        self.avoid_text.default = view.prefs["avoid_text"] or None
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        self.view.prefs["avoid_text"] = str(self.avoid_text.value).strip()
-        self.view.stop()
-        await self.view.cog.save_clock_in(interaction, self.view.prefs)
-
-
-class ClockInView(discord.ui.View):
-    """ฟอร์มตอนกดเข้างาน: เลือกงานที่รับวันนี้ + คนที่ไม่รับเข้าห้อง (เห็นเฉพาะพนักงานคนกด)"""
-
-    def __init__(self, cog: "AttendanceCog", user: discord.abc.User, prefs: dict) -> None:
-        super().__init__(timeout=300)
-        self.cog = cog
-        self.user = user
-        self.prefs = prefs
-
-        options = accept_options(cog.cfg)
-        selected = set(prefs["accepts"]) or {o["key"] for o in options if o.get("default", True)}
-        self.accept_select = discord.ui.Select(
-            placeholder="วันนี้รับงานแบบไหนบ้าง (เลือกได้หลายข้อ)",
-            min_values=1,
-            max_values=len(options),
-            row=0,
-            options=[
-                discord.SelectOption(
-                    label=o["label"][:100], value=o["key"], emoji=o.get("emoji"), default=o["key"] in selected
-                )
-                for o in options
-            ],
-        )
-        self.accept_select.callback = self._on_accept
-        self.add_item(self.accept_select)
-        self.prefs["accepts"] = [o["key"] for o in options if o["key"] in selected]
-
-        self.avoid_select = discord.ui.UserSelect(
-            placeholder="⛔ คนที่ไม่รับเข้าห้องด้วยวันนี้ (ไม่บังคับ)",
-            min_values=0,
-            max_values=10,
-            row=1,
-            default_values=[discord.Object(id=uid) for uid in prefs["avoid_ids"][:10]],
-        )
-        self.avoid_select.callback = self._on_avoid
-        self.add_item(self.avoid_select)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return interaction.user.id == self.user.id
-
-    async def _on_accept(self, interaction: discord.Interaction) -> None:
-        self.prefs["accepts"] = list(self.accept_select.values)
-        await interaction.response.defer()
-
-    async def _on_avoid(self, interaction: discord.Interaction) -> None:
-        self.prefs["avoid_ids"] = [u.id for u in self.avoid_select.values]
-        await interaction.response.defer()
-
-    @discord.ui.button(label="ถัดไป: ยืนยันเข้างาน", emoji="✅", style=discord.ButtonStyle.success, row=2)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(AvoidNoteModal(self))
 
 
 class AttendancePanel(discord.ui.View):
@@ -250,72 +134,41 @@ class AttendanceCog(commands.Cog):
     async def clock_in(self, interaction: discord.Interaction) -> None:
         if await self._deny_if_not_staff(interaction):
             return
-        current = await self.db.open_attendance(interaction.user.id)
-        opt_in = [o for o in accept_options(self.cfg) if not o.get("default", True)]
-        opt_in_note = "".join(f"\n┗ {o.get('emoji', '')} {o['label']} ต้องติ๊กเองเท่านั้น" for o in opt_in)
-        embed = discord.Embed(
-            title="✏️ แก้ไขงานที่รับวันนี้" if current else "🟢 เข้างาน วันนี้รับงานแบบไหน?",
-            description=(
-                f"1️⃣ เลือก**งานที่รับวันนี้** (เลือกได้หลายข้อ){opt_in_note}\n"
-                "2️⃣ เลือก**คนที่ไม่รับ**เข้าห้องด้วย (ไม่บังคับ)\n"
-                "┗ รีเซปชั่นจะเปิดบิลคู่กับคนนี้ไม่ได้\n"
-                "3️⃣ กด **ยืนยันเข้างาน** แล้วพิมพ์ชื่อ/หมายเหตุเพิ่มได้"
-            ),
-            color=COLOR_MAIN,
-        )
-        embed.set_author(name="🔒 รายชื่อคนที่ไม่รับ เห็นเฉพาะคุณกับแอดมิน/รีเซปชั่น")
-        if current:
-            embed.set_footer(text="วันนี้คุณเข้างานแล้ว ยืนยันเพื่ออัปเดตข้อมูล (เวลาเข้างานไม่เปลี่ยน)")
-        await interaction.response.send_message(
-            embed=embed, view=ClockInView(self, interaction.user, load_prefs(current)), ephemeral=True
-        )
-
-    async def save_clock_in(self, interaction: discord.Interaction, prefs: dict) -> None:
-        """บันทึกเข้างาน (หรืออัปเดตงานที่รับ ถ้าวันนี้เข้างานแล้ว) — เรียกจาก AvoidNoteModal"""
         with busy(f"clock:{interaction.user.id}") as ok:  # กันกดซ้ำแล้วได้ 2 รายการ
             if not ok:
                 await interaction.response.send_message(BUSY_TEXT, ephemeral=True)
                 return
-            await self._save_clock_in(interaction, prefs)
+            await self._clock_in(interaction)
 
-    async def _save_clock_in(self, interaction: discord.Interaction, prefs: dict) -> None:
+    async def _clock_in(self, interaction: discord.Interaction) -> None:
         user = interaction.user
-        prefs_json = json.dumps(prefs, ensure_ascii=False)
         current = await self.db.open_attendance(user.id)
-        summary = format_prefs(self.cfg, prefs, private=True)
-
         if current is not None:
-            await self.db.update_attendance(current["id"], prefs=prefs_json)
-            await interaction.response.edit_message(
-                embed=discord.Embed(title="✏️ อัปเดตงานที่รับวันนี้แล้ว", description=summary, color=COLOR_OK),
-                view=None,
+            await interaction.response.send_message(
+                f"วันนี้คุณเข้างานแล้วค่ะ ({discord_ts(from_iso(current['clock_in']))}) กดผิด กด ↩️ ยกเลิกเข้างานได้",
+                ephemeral=True,
             )
-            await self._notify_admin(f"✏️ <@{user.id}> แก้ไขงานที่รับวันนี้ · {summary}")
             return
-
         now = now_utc()
-        row_id = await self.db.create_attendance(interaction.guild_id or self.cfg.guild_id, user.id, to_iso(now))
-        await self.db.update_attendance(row_id, prefs=prefs_json)
-        await interaction.response.edit_message(
+        await self.db.create_attendance(interaction.guild_id or self.cfg.guild_id, user.id, to_iso(now))
+        await interaction.response.send_message(
             embed=discord.Embed(
                 title=f"🟢 บันทึกเข้างานแล้ว {fmt_time(now, self.cfg.tz)} น.",
                 description=(
-                    f"{summary}\n\n"
                     f"> ✂️ ไม่ต้องกดออกงาน บอทตัดให้อัตโนมัติตอน {self.cutoff_label()}\n"
-                    "> ↩️ กดผิด กดยกเลิกเข้างานได้\n"
-                    "> 🟢 อยากเปลี่ยนงานที่รับ กดเข้างานอีกครั้งได้เลยค่ะ"
+                    "> ↩️ กดผิด กดยกเลิกเข้างานได้"
                 ),
                 color=COLOR_OK,
             ),
-            view=None,
+            ephemeral=True,
         )
         await self._set_on_duty(interaction.guild, user.id, True)
-        await self._notify_admin(f"🟢 <@{user.id}> เข้างาน {discord_ts(now)} · {summary}")
+        await self._notify_admin(f"🟢 <@{user.id}> เข้างาน {discord_ts(now)}")
 
-    async def today_prefs(self, *, on_duty_only: bool = False) -> dict[int, dict]:
-        """{user_id: prefs} ของพนักงานที่เข้างานวันนี้ (ใช้ตอนเปิดบิล) — on_duty_only = เฉพาะคนที่ยังไม่ถูกตัดออกงาน"""
+    async def clocked_in_today(self, *, on_duty_only: bool = False) -> dict[int, dt.datetime]:
+        """{user_id: เวลาเข้างาน} ของวันนี้ (ใช้ตอนเปิดบิล) — on_duty_only = เฉพาะคนที่ยังไม่ถูกตัดออกงาน"""
         return {
-            r["user_id"]: load_prefs(r)
+            r["user_id"]: from_iso(r["clock_in"])
             for r in await self.working_today()
             if not on_duty_only or r["clock_out"] is None
         }
@@ -391,11 +244,8 @@ class AttendanceCog(commands.Cog):
         embed.add_field(
             name="📌 สถานะวันนี้",
             value=(
-                f"🟢 เข้างานแล้ว ({discord_ts(from_iso(current['clock_in']))})\n"
-                f"┗ {format_prefs(self.cfg, load_prefs(current), private=True)}"
-                if current
-                else "⚪ ยังไม่ได้กดเข้างาน"
-            )[:1024],
+                f"🟢 เข้างานแล้ว ({discord_ts(from_iso(current['clock_in']))})" if current else "⚪ ยังไม่ได้กดเข้างาน"
+            ),
             inline=False,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -531,7 +381,7 @@ class AttendanceCog(commands.Cog):
             "กดปุ่มได้เลย ผลลัพธ์จะเห็นเฉพาะคุณ",
             [
                 ("🕒 ลงเวลา", [
-                    ("🟢 เข้างาน", "กดเมื่อมาทำงาน แล้วเลือกงานที่รับวันนี้"),
+                    ("🟢 เข้างาน", "กดครั้งเดียวเมื่อมาทำงาน"),
                     ("↩️ ยกเลิกเข้างาน", "กดผิด กดยกเลิกได้"),
                     ("🕒 ชั่วโมงของฉัน", "ดูชั่วโมงสะสมของรอบนี้"),
                 ]),
@@ -558,18 +408,14 @@ class AttendanceCog(commands.Cog):
             seen.setdefault(r["user_id"], r)
         return list(seen.values())
 
-    async def today_embed(self, *, private: bool = False) -> discord.Embed:
-        """คนที่มาทำงานวันนี้ + งานที่รับ — private=True แสดงคนที่ไม่รับด้วย (แอดมิน/รีเซปชั่น)"""
+    async def today_embed(self) -> discord.Embed:
+        """คนที่มาทำงานวันนี้ + เวลาเข้างาน"""
         rows = await self.working_today()
         if not rows:
             return discord.Embed(
                 title="🟢 มาทำงานวันนี้", description="วันนี้ยังไม่มีพนักงานกดเข้างานค่ะ ☕", color=COLOR_MAIN
             )
-        lines = [
-            f"💃 <@{r['user_id']}>　🕒 {discord_ts(from_iso(r['clock_in']))}\n"
-            f"┗ {format_prefs(self.cfg, load_prefs(r), private=private)}"
-            for r in rows
-        ]
+        lines = [f"💃 <@{r['user_id']}>　🕒 {discord_ts(from_iso(r['clock_in']))}" for r in rows]
         embed = discord.Embed(
             title=f"🟢 มาทำงานวันนี้ ({len(rows)} คน)", description="\n".join(lines)[:4000], color=COLOR_OK
         )
@@ -580,13 +426,7 @@ class AttendanceCog(commands.Cog):
 
     @app_commands.command(name="on_duty", description="ดูว่าวันนี้ใครมาทำงานบ้าง")
     async def on_duty_command(self, interaction: discord.Interaction) -> None:
-        private = is_reception(interaction.user, self.cfg)
-        await interaction.response.send_message(embed=await self.today_embed(private=private), ephemeral=True)
-
-    @app_commands.command(name="staff_today", description="ดูว่าวันนี้พนักงานคนไหนมาทำงานบ้าง และรับงานแบบไหน")
-    async def staff_today_command(self, interaction: discord.Interaction) -> None:
-        private = is_reception(interaction.user, self.cfg)
-        await interaction.response.send_message(embed=await self.today_embed(private=private), ephemeral=True)
+        await interaction.response.send_message(embed=await self.today_embed(), ephemeral=True)
 
     @app_commands.command(name="attendance_report", description="สรุปชั่วโมงงานพนักงานของรอบปัจจุบัน (แอดมิน)")
     async def attendance_report(self, interaction: discord.Interaction) -> None:

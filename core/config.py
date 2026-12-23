@@ -20,7 +20,7 @@ def _ids(raw: Any) -> list[int]:
 
 
 # ข้อมูลประจำบริการที่เพิ่มมาทีหลัง — config.json เดิมที่ยังไม่มี จะดึงจาก config.example.json (บริการ key เดียวกัน)
-SERVICE_META = ("category", "adult_only", "group_consent", "description", "per_unit", "unit_label")
+SERVICE_META = ("adult_only", "description", "per_unit", "unit_label")
 
 
 class Config:
@@ -41,7 +41,7 @@ class Config:
         self._fill_service_meta()
 
     def _fill_service_meta(self) -> None:
-        """เติมประเภทงาน/18+/คำอธิบายให้บริการใน config.json เดิม (เฉพาะช่องที่ไม่มี ไม่ทับค่าที่ร้านตั้งเอง)"""
+        """เติม 18+/คำอธิบาย/คิดต่อหน่วยให้บริการใน config.json เดิม (เฉพาะช่องที่ไม่มี ไม่ทับค่าที่ร้านตั้งเอง)"""
         example = self.path.with_name("config.example.json")
         if not example.exists() or example == self.path:
             return

@@ -61,7 +61,6 @@ def menu_embed(cfg) -> discord.Embed:
             price = float(svc.get("extra_customer_price") or 0)
             extra.append(
                 f"มาได้ {svc['max_customers']} คน" + (f" (เพิ่มคนละ {price:,.0f})" if price else "")
-                + (" ถ้าโฮสต์ยินยอม" if svc.get("group_consent") else "")
             )
         if extra:
             lines.append("┗ 👥 " + " · ".join(extra))
@@ -119,8 +118,7 @@ class RequestPanel(discord.ui.View):
         row=0,
     )
     async def staff_today(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        # private=False: ลูกค้าเห็นแค่ใครเข้างานและรับงานอะไร ไม่เห็นรายชื่อคนที่พนักงานไม่รับ
-        embed = await interaction.client.get_cog("AttendanceCog").today_embed(private=False)
+        embed = await interaction.client.get_cog("AttendanceCog").today_embed()
         embed.add_field(name="🤍 สำคัญ", value=COMFORT_NOTE, inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -191,7 +189,7 @@ def request_panel_embed(cfg, guild: discord.Guild | None = None) -> discord.Embe
             ("🛎️ บริการลูกค้า", [
                 ("💬 สอบถามเจ้าหน้าที่", "คุยกับทีมงานตัวต่อตัว · จองโฮสต์ / สั่งบริการ"),
                 ("📜 เมนู & ราคา", "ดูบริการและราคาทั้งหมดของร้าน"),
-                ("👥 พนักงานวันนี้", "ใครเข้างาน และรับงานแบบไหนบ้าง"),
+                ("👥 พนักงานวันนี้", "วันนี้มีใครมาทำงานบ้าง"),
             ]),
             ("🎁 สนับสนุน", [
                 ("🎁 โดเนท", "สนับสนุนร้านหรือโฮสต์คนโปรด พร้อมฝากข้อความ"),

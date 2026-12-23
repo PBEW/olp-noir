@@ -37,6 +37,7 @@ from core.utils import (
     NOT_RECEPTION,
     TimeParseError,
     discord_ts,
+    fmt_time,
     from_iso,
     is_reception,
     money,
@@ -47,8 +48,6 @@ from core.utils import (
     to_iso,
 )
 from core.vip_logic import active_tier, cycle_month_key
-
-from .attendance import accept_label
 
 BACKFILL_MAX_DAYS = 31
 
@@ -231,7 +230,7 @@ class OpenBillWizard(discord.ui.View):
 
     - ลูกค้าหลายคน = บิลเดียว มีคนจ่าย 1 คน (กด 💳 คนจ่าย เพื่อสลับ) คิดค่าลูกค้าเพิ่มตามที่ตั้งในบริการ
     - พนักงานหลายคน = คิดค่าพนักงานเพิ่มตามที่ตั้งในบริการ และทุกคนต้องกดรับงานเอง
-    - today = งานที่พนักงานรับวันนี้ (จากฟอร์มเข้างาน) ใช้เช็กว่าคนนี้รับงานแบบนี้/ลูกค้าคนนี้ไหม
+    - today = {staff_id: เวลาเข้างาน} ของคนที่กดเข้างานวันนี้
     - backfill = คีย์บิลย้อนหลัง (เลือกพนักงานได้ทุกคน ไม่ส่ง DM บันทึกเป็นชำระแล้ว)
     """
 
@@ -239,7 +238,7 @@ class OpenBillWizard(discord.ui.View):
         self,
         cog: "ReceptionCog",
         opener: discord.Member,
-        today: dict[int, dict] | None = None,
+        today: dict[int, dt.datetime] | None = None,
         *,
         backfill: bool = False,
     ) -> None:
@@ -248,7 +247,7 @@ class OpenBillWizard(discord.ui.View):
         self.cfg = cog.cfg
         self.opener = opener
         self.backfill = backfill
-        self.today = today or {}  # {staff_id: prefs} ของคนที่กดเข้างานวันนี้
+        self.today = today or {}
         self.customers: list[discord.abc.User] = []
         self.payer_id: int | None = None
         self.staff_ids: list[int] = []
@@ -423,63 +422,8 @@ class OpenBillWizard(discord.ui.View):
         return [self.payer_id, *[c for c in self.customer_ids if c != self.payer_id]] if self.payer_id else []
 
     def _staff_hint(self, staff_id: int) -> str:
-        prefs = self.today.get(staff_id)
-        if prefs is None:
-            return "ยังไม่กดเข้างานวันนี้"
-        accepts = ", ".join(accept_label(self.cfg, k) for k in prefs["accepts"]) or "ไม่ได้ระบุ"
-        return f"รับ: {accepts}"[:100]
-
-    def _categories(self, *, adult_only: bool = False) -> set[str]:
-        found = set()
-        for key in self.service_keys:
-            svc = self.cfg.service(key) or {}
-            if svc.get("category") and (svc.get("adult_only") or not adult_only):
-                found.add(svc["category"])
-        return found
-
-    def _prefs_problem(self) -> str | None:
-        """ห้ามเปิดบิลถ้า: พนักงานไม่รับลูกค้าคนนี้วันนี้ / ไม่ได้เลือกรับงาน 18+ / ไม่รับลูกค้าหลายคน
-
-        คนที่เข้างานโดยไม่มีข้อมูลงานที่รับ (รายการเก่าก่อนมีฟอร์ม) จะไม่ถูกบล็อก แค่ขึ้นคำเตือน
-        """
-        group = [k for k in dict.fromkeys(self.service_keys) if (self.cfg.service(k) or {}).get("group_consent")]
-        for sid in self.staff_ids:
-            prefs = self.today.get(sid)
-            if prefs is None:
-                continue
-            blocked = [cid for cid in self.customer_ids if cid in prefs["avoid_ids"]]
-            if blocked:
-                return f"<@{sid}> แจ้งไว้ว่าวันนี้ไม่รับ <@{blocked[0]}> ค่ะ เลือกพนักงานคนอื่นนะคะ"
-            if not prefs["accepts"]:
-                continue
-            missing = self._categories(adult_only=True) - set(prefs["accepts"])
-            if missing:
-                labels = ", ".join(accept_label(self.cfg, k) for k in sorted(missing))
-                return f"<@{sid}> วันนี้ไม่รับ {labels} · บริการ 18+ เปิดบิลให้คนนี้ไม่ได้ค่ะ"
-            if group and len(self.customers) > 1 and "group_vip" not in prefs["accepts"]:
-                return (
-                    f"<@{sid}> ไม่ได้เลือกรับลูกค้าหลายคนวันนี้ "
-                    f"**{self.cfg.service_names(group)}** เปิดให้ลูกค้า {len(self.customers)} คนไม่ได้ค่ะ"
-                )
-        return None
-
-    def staff_warnings(self) -> list[str]:
-        """คำเตือน (ไม่บล็อก): ยังไม่เข้างาน / ไม่รับงานประเภทนี้ / มีหมายเหตุ"""
-        lines = []
-        for sid in self.staff_ids:
-            prefs = self.today.get(sid)
-            if prefs is None:
-                lines.append(f"⚪ <@{sid}> ยังไม่กดเข้างานวันนี้")
-                continue
-            missing = self._categories() - set(prefs["accepts"])
-            if not prefs["accepts"]:
-                lines.append(f"❔ <@{sid}> ไม่ได้ระบุงานที่รับวันนี้ ถามเจ้าตัวก่อนนะคะ")
-            elif missing:
-                labels = ", ".join(accept_label(self.cfg, k) for k in sorted(missing))
-                lines.append(f"⚠️ <@{sid}> วันนี้ไม่รับ: {labels}")
-            if prefs["avoid_text"]:
-                lines.append(f"📝 <@{sid}> หมายเหตุ: {prefs['avoid_text'][:150]}")
-        return lines
+        clock_in = self.today.get(staff_id)
+        return f"เข้างาน {fmt_time(clock_in, self.cfg.tz)} น." if clock_in else "ยังไม่กดเข้างานวันนี้"
 
     def _validate(self) -> str | None:
         if not self.customers:
@@ -493,11 +437,9 @@ class OpenBillWizard(discord.ui.View):
         if self._requires_room() and not self.room_key:
             return "บริการที่เลือกต้องระบุ **ห้อง** ด้วยค่ะ"
         problem = validate_selection(self.cfg, self.service_keys, len(self.staff_ids), len(self.customers))
-        if problem or self.backfill:  # ย้อนหลัง = งานจบไปแล้ว ไม่ต้องเทียบกับงานที่รับ "วันนี้"
+        if problem or self.backfill:  # ย้อนหลัง = งานจบไปแล้ว ไม่ต้องเช็ก Role 18+
             return problem
-        return self._prefs_problem() or next(
-            (p for c in self.customers if (p := adult_problem(self.cfg, c, self.service_keys))), None
-        )
+        return next((p for c in self.customers if (p := adult_problem(self.cfg, c, self.service_keys))), None)
 
     async def _quote(self, service_keys: list[str], tier: str | None, now_local: dt.datetime):
         return await quote_services(
@@ -547,7 +489,6 @@ class OpenBillWizard(discord.ui.View):
             inline=True,
         )
         if not self.staff_ids and self.today and not self.backfill:
-            # รายชื่อคนที่เข้างานอยู่ + งานที่รับเต็มๆ (ในช่องเลือกตัดคำอธิบายไว้ที่ 100 ตัวอักษร)
             lines, used = [], 0
             for sid in self.today:
                 line = f"🟢 <@{sid}> · {self._staff_hint(sid)}"
@@ -612,10 +553,6 @@ class OpenBillWizard(discord.ui.View):
                     + "\n-# เปิดบิลได้ แต่เช็กเวลาให้ไม่ชนกันนะคะ",
                     inline=False,
                 )
-
-        warnings = [] if self.backfill else self.staff_warnings()
-        if warnings:
-            embed.add_field(name="🔎 เช็คพนักงาน", value="\n".join(warnings)[:1024], inline=False)
 
         problem = limit_problem or (
             self._validate() if self.customers and self.staff_ids and self.service_keys else None
@@ -907,8 +844,7 @@ class ReceptionPanel(discord.ui.View):
 
     @discord.ui.button(label="มาทำงานวันนี้", emoji="🟢", style=discord.ButtonStyle.secondary, custom_id="olp:panel:working_today", row=2)
     async def working_today(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        # มุมมองเดียวกับเมนูแอดมิน: รวมงานที่รับ และรายชื่อคนที่พนักงานไม่รับ (ใช้ตอนเลือกพนักงานเปิดบิล)
-        embed = await interaction.client.get_cog("AttendanceCog").today_embed(private=True)
+        embed = await interaction.client.get_cog("AttendanceCog").today_embed()
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -968,7 +904,7 @@ def reception_panel_embed(cfg, guild: discord.Guild | None) -> discord.Embed:
             ]),
             ("👀 ภาพรวมวันนี้", [
                 ("📋 งานที่กำลังดำเนินอยู่", "ดูงานที่ยังไม่จบเวลา"),
-                ("🟢 มาทำงานวันนี้", "ใครเข้างาน รับงานแบบไหน และไม่รับใคร"),
+                ("🟢 มาทำงานวันนี้", "ใครเข้างานแล้วบ้าง และเข้ากี่โมง"),
             ]),
             ("💡 ควรรู้", (
                 "• เลือกพนักงานได้หลายคน **ทุกคนต้องกดรับงานเอง** ถึงส่งยอดให้ลูกค้า\n"
@@ -995,7 +931,7 @@ class ReceptionCog(commands.Cog):
             await interaction.response.send_message(NOT_RECEPTION, ephemeral=True)
             return
         attendance = self.bot.get_cog("AttendanceCog")
-        wizard = OpenBillWizard(self, interaction.user, await attendance.today_prefs(on_duty_only=not backfill), backfill=backfill)
+        wizard = OpenBillWizard(self, interaction.user, await attendance.clocked_in_today(on_duty_only=not backfill), backfill=backfill)
         if wizard.staff_picker.empty:
             await interaction.response.send_message(
                 "⚠️ ไม่พบสมาชิกที่มี Role พนักงานค่ะ ตั้งที่ ⚙️ ตั้งค่าร้าน → 🧭 ระบบบอท ก่อนนะคะ"

@@ -227,9 +227,6 @@ class Database:
                 "backfilled": "INTEGER NOT NULL DEFAULT 0",   # 1 = คีย์บิลย้อนหลัง
                 "accepted_by": "TEXT NOT NULL DEFAULT '[]'",  # JSON list พนักงานที่กดรับงานแล้ว (ครบทุกคนจึงส่งยอดให้ลูกค้า)
             },
-            "attendance": {
-                "prefs": "TEXT",                              # JSON {accepts, avoid_ids, avoid_text} งานที่รับวันนี้
-            },
             "vip_orders": {
                 "seller_id": "INTEGER",                       # พนักงานที่แนะนำ (ได้ค่าคอม)
                 "commission": "REAL NOT NULL DEFAULT 0",      # ค่าคอมของพนักงาน

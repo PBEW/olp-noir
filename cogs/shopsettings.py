@@ -14,8 +14,6 @@ from discord.ext import commands
 from core.embeds import COLOR_INFO, COLOR_OK, COLOR_WARN, panel_embed, rows_text
 from core.utils import is_admin, money
 
-from .attendance import accept_label, accept_options
-
 log = logging.getLogger("olp.settings")
 
 NOT_ADMIN = "เฉพาะแอดมินเท่านั้นค่ะ"
@@ -139,7 +137,7 @@ class SimpleModal(discord.ui.Modal):
 SECTIONS = [
     ("bot", "ระบบบอท", "🧭", "ห้อง · Role (แอดมิน/รีเซปชั่น/พนักงาน/VIP) · เวลาแจ้งเตือน"),
     ("rooms", "ห้องบริการ", "🚪", "เพิ่ม / เปลี่ยนชื่อ / ลบห้อง"),
-    ("services", "บริการ & ราคา", "🛎️", "เพิ่ม / แก้ราคา / ประเภทงาน · 18+ · ห้องที่ใช้ได้"),
+    ("services", "บริการ & ราคา", "🛎️", "เพิ่ม / แก้ราคา / หลายคน / 18+ · ห้องที่ใช้ได้"),
     ("vip", "แพ็กเกจ VIP", "💎", "แก้ราคาแพ็กเกจ"),
     ("share", "ส่วนแบ่งพนักงาน", "💸", "% ค่าเริ่มต้น และรายคน"),
     ("discount", "โค้ดส่วนลด", "🎟️", "เพิ่ม / ลบโค้ด"),
@@ -426,14 +424,10 @@ def _multi_summary(svc: dict) -> str:
     return ("\n　" + " · ".join(parts)) if parts else ""
 
 
-def _type_summary(cfg, svc: dict) -> str:
+def _type_summary(svc: dict) -> str:
     parts = []
-    if svc.get("category"):
-        parts.append(accept_label(cfg, svc["category"]))
     if svc.get("adult_only"):
         parts.append("🔞 18+")
-    if svc.get("group_consent"):
-        parts.append("👥 หลายคนต้องยินยอม")
     if svc.get("per_unit"):
         parts.append(f"🔢 คิดต่อ{svc.get('unit_label', 'หน่วย')}")
     return ("\n　" + " · ".join(parts)) if parts else ""
@@ -479,7 +473,7 @@ class ServicesView(Section):
             lines.append(
                 f"{s.get('emoji', '•')} **{s['name']}** — {format_price(p.get('normal', 0))} บาท / {s.get('duration_minutes', 60)} นาที\n　VIP: {vip}{room}"
                 + _multi_summary(s)
-                + _type_summary(self.cfg, s)
+                + _type_summary(s)
             )
         embed = discord.Embed(title="🛎️ บริการ & ราคา", description="\n".join(lines)[:4000] or "-", color=COLOR_INFO)
         embed.add_field(
@@ -530,7 +524,7 @@ class ServicesView(Section):
 
         await interaction.response.send_modal(SimpleModal(f"👥 หลายคน · {svc['name']}", _multi_fields(svc), done))
 
-    @discord.ui.button(label="ประเภท · 18+ · ห้อง", emoji="🏷️", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="18+ · ห้อง · คำอธิบาย", emoji="🏷️", style=discord.ButtonStyle.secondary, row=2)
     async def kind(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if await self._need_selected(interaction):
             return
@@ -548,7 +542,7 @@ class ServicesView(Section):
 
 
 class ServiceTypeView(AdminOnlyView):
-    """ประเภทงานของบริการ 1 รายการ: ใช้เทียบกับงานที่พนักงานเลือกรับตอนเข้างาน + กติกา 18+ / หลายคน / ห้องที่ใช้ได้"""
+    """รายละเอียดของบริการ 1 รายการ: 18+ / คิดต่อหน่วย / ห้องที่ใช้ได้ / คำอธิบายในเมนู"""
 
     def __init__(self, cfg, key: str) -> None:
         super().__init__()
@@ -556,33 +550,12 @@ class ServiceTypeView(AdminOnlyView):
         self.key = key
         svc = self.svc
 
-        category = discord.ui.Select(
-            placeholder="ประเภทงาน (เทียบกับที่พนักงานเลือกตอนเข้างาน)",
-            row=0,
-            options=[
-                discord.SelectOption(
-                    label=o["label"][:100], value=o["key"], emoji=o.get("emoji"), default=o["key"] == svc.get("category")
-                )
-                for o in accept_options(cfg)[:24]
-                if o["key"] != "group_vip"
-            ]
-            + [discord.SelectOption(label="ไม่ระบุ (ไม่ต้องเช็ก)", value="-", emoji="▫️", default=not svc.get("category"))],
-        )
-
-        async def on_category(interaction: discord.Interaction) -> None:
-            value = category.values[0]
-            self.svc["category"] = None if value == "-" else value
-            await self._done(interaction, f"ประเภทงาน → {accept_label(cfg, value) if value != '-' else 'ไม่ระบุ'}")
-
-        category.callback = on_category
-        self.add_item(category)
-
         rooms = cfg.rooms[:25]
         if svc.get("require_room") and rooms:
             usable = {r["key"] for r in cfg.rooms_for_services([key])}
             room_select = discord.ui.Select(
                 placeholder="ห้องที่ใช้กับบริการนี้ได้",
-                row=1,
+                row=0,
                 min_values=1,
                 max_values=len(rooms),
                 options=[
@@ -607,13 +580,8 @@ class ServiceTypeView(AdminOnlyView):
         return discord.Embed(
             title=f"🏷️ {svc.get('emoji') or ''} {svc.get('name', self.key)}",
             description=rows_text([
-                ("🏷️", "ประเภทงาน", accept_label(self.cfg, svc["category"]) if svc.get("category") else "ไม่ระบุ"),
                 ("🔞", "บริการ 18+", (
-                    "ใช่ · ลูกค้าต้องมี Role ยืนยันอายุ (ถ้าตั้งไว้) และพนักงานต้องเลือกรับงานประเภทนี้"
-                    if svc.get("adult_only") else "ไม่ใช่"
-                )),
-                ("👥", "ลูกค้าหลายคน", (
-                    "เปิดได้เฉพาะพนักงานที่เลือกรับลูกค้าหลายคนตอนเข้างาน" if svc.get("group_consent") else "ไม่ต้องขอเพิ่ม"
+                    "ใช่ · ลูกค้าต้องมี Role ยืนยันอายุ (ถ้าตั้งไว้)" if svc.get("adult_only") else "ไม่ใช่"
                 )),
                 ("🔢", "คิดเงิน", (
                     f"ต่อ{svc.get('unit_label', 'หน่วย')} (กรอกจำนวนตอนเปิดบิล)" if svc.get("per_unit") else "ต่อครั้ง"
@@ -639,10 +607,6 @@ class ServiceTypeView(AdminOnlyView):
     @discord.ui.button(label="18+", emoji="🔞", style=discord.ButtonStyle.secondary, row=2)
     async def adult(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._toggle(interaction, "adult_only", "บริการ 18+")
-
-    @discord.ui.button(label="หลายคนต้องยินยอม", emoji="👥", style=discord.ButtonStyle.secondary, row=2)
-    async def group(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self._toggle(interaction, "group_consent", "ลูกค้าหลายคนต้องยินยอม")
 
     @discord.ui.button(label="คิดต่อหน่วย", emoji="🔢", style=discord.ButtonStyle.secondary, row=2)
     async def unit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
