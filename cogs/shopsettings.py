@@ -11,7 +11,7 @@ import time
 import discord
 from discord.ext import commands
 
-from core.embeds import COLOR_INFO, COLOR_MAIN, COLOR_OK, COLOR_WARN, panel_embed, rows_text
+from core.embeds import COLOR_INFO, COLOR_OK, COLOR_WARN, panel_embed, rows_text
 from core.utils import is_admin, money
 
 log = logging.getLogger("olp.settings")
@@ -137,12 +137,12 @@ class SimpleModal(discord.ui.Modal):
 SECTIONS = [
     ("bot", "ระบบบอท", "🧭", "ห้อง · Role (แอดมิน/รีเซปชั่น/พนักงาน/VIP) · เวลาแจ้งเตือน"),
     ("rooms", "ห้องบริการ", "🚪", "เพิ่ม / เปลี่ยนชื่อ / ลบห้อง"),
-    ("services", "บริการ & ราคา", "🛎️", "เพิ่ม / แก้ราคา / ลบบริการ"),
+    ("services", "บริการ & ราคา", "🛎️", "เพิ่ม / แก้ราคา / หลายคน / 18+ · ห้องที่ใช้ได้"),
     ("vip", "แพ็กเกจ VIP", "💎", "แก้ราคาแพ็กเกจ"),
     ("share", "ส่วนแบ่งพนักงาน", "💸", "% ค่าเริ่มต้น และรายคน"),
     ("discount", "โค้ดส่วนลด", "🎟️", "เพิ่ม / ลบโค้ด"),
     ("payment", "การชำระเงิน", "💳", "พร้อมเพย์ / ชื่อบัญชี / QR"),
-    ("other", "อื่น ๆ", "🔧", "เวลาตัดออกงาน · โดเนท · Ticket"),
+    ("other", "อื่น ๆ", "🔧", "ชื่อร้าน · เวลาตัดออกงาน · โดเนท · Ticket"),
 ]
 
 
@@ -167,7 +167,7 @@ def home_embed(cfg) -> discord.Embed:
                 (f"💸 ส่วนแบ่งพนักงาน · {_num(cfg.get('revenue_share.default_staff_percent', 60))}%", "ค่าเริ่มต้น และตั้งรายคน"),
                 (f"🎟️ โค้ดส่วนลด · {len(cfg.get('discount_codes', {}) or {})} โค้ด", "ใช้ตอนซื้อ VIP"),
                 (f"💳 การชำระเงิน · {'✅ พร้อมใช้' if pay_ok else '⚠️ ยังไม่ใส่เลขพร้อมเพย์'}", "พร้อมเพย์ · ชื่อบัญชี · รูป QR"),
-                ("🔧 อื่น ๆ", "เวลาตัดออกงาน · โดเนท · ปิด Ticket"),
+                ("🔧 อื่น ๆ", "ชื่อร้าน · เวลาตัดออกงาน · โดเนท · ปิด Ticket"),
             ]),
         ],
         footer="ทุกการแก้ไขแจ้งเข้าห้อง Log (ไม่ตั้ง = ห้องแอดมิน) ว่าใครแก้อะไร",
@@ -424,6 +424,31 @@ def _multi_summary(svc: dict) -> str:
     return ("\n　" + " · ".join(parts)) if parts else ""
 
 
+def _type_summary(svc: dict) -> str:
+    parts = []
+    if svc.get("adult_only"):
+        parts.append("🔞 18+")
+    if svc.get("per_unit"):
+        parts.append(f"🔢 คิดต่อ{svc.get('unit_label', 'หน่วย')}")
+    return ("\n　" + " · ".join(parts)) if parts else ""
+
+
+def _set_service_rooms(cfg, key: str, wanted: set[str]) -> None:
+    """กำหนดห้องที่ใช้กับบริการนี้ได้ (ห้องที่ไม่มีรายการ services = ใช้ได้ทุกบริการ)"""
+    every = [x["key"] for x in cfg.services if x.get("require_room")]
+    for room in cfg.data.setdefault("rooms", []):
+        allowed = set(room.get("services") or every)
+        allowed.discard("-")
+        if room["key"] in wanted:
+            allowed.add(key)
+        else:
+            allowed.discard(key)
+        if allowed >= set(every):
+            room.pop("services", None)
+        else:
+            room["services"] = [k for k in every if k in allowed] or ["-"]  # "-" = ไม่รับบริการไหนเลย
+
+
 class ServicesView(Section):
     def __init__(self, cfg) -> None:
         super().__init__(cfg)
@@ -448,6 +473,7 @@ class ServicesView(Section):
             lines.append(
                 f"{s.get('emoji', '•')} **{s['name']}** — {format_price(p.get('normal', 0))} บาท / {s.get('duration_minutes', 60)} นาที\n　VIP: {vip}{room}"
                 + _multi_summary(s)
+                + _type_summary(s)
             )
         embed = discord.Embed(title="🛎️ บริการ & ราคา", description="\n".join(lines)[:4000] or "-", color=COLOR_INFO)
         embed.add_field(
@@ -498,6 +524,13 @@ class ServicesView(Section):
 
         await interaction.response.send_modal(SimpleModal(f"👥 หลายคน · {svc['name']}", _multi_fields(svc), done))
 
+    @discord.ui.button(label="18+ · ห้อง · คำอธิบาย", emoji="🏷️", style=discord.ButtonStyle.secondary, row=2)
+    async def kind(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if await self._need_selected(interaction):
+            return
+        view = ServiceTypeView(self.cfg, self.selected)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
     @discord.ui.button(label="ลบบริการ", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
     async def delete(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if await self._need_selected(interaction):
@@ -506,6 +539,101 @@ class ServicesView(Section):
         self.cfg.data["services"].remove(svc)
         await _save(interaction, f"ลบบริการ **{svc['name']}** (บิลเก่ายังเก็บไว้ตามเดิม)")
         await self.refresh(interaction)
+
+
+class ServiceTypeView(AdminOnlyView):
+    """รายละเอียดของบริการ 1 รายการ: 18+ / คิดต่อหน่วย / ห้องที่ใช้ได้ / คำอธิบายในเมนู"""
+
+    def __init__(self, cfg, key: str) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.key = key
+        svc = self.svc
+
+        rooms = cfg.rooms[:25]
+        if svc.get("require_room") and rooms:
+            usable = {r["key"] for r in cfg.rooms_for_services([key])}
+            room_select = discord.ui.Select(
+                placeholder="ห้องที่ใช้กับบริการนี้ได้",
+                row=0,
+                min_values=1,
+                max_values=len(rooms),
+                options=[
+                    discord.SelectOption(label=r["name"][:100], value=r["key"], default=r["key"] in usable) for r in rooms
+                ],
+            )
+
+            async def on_rooms(interaction: discord.Interaction) -> None:
+                _set_service_rooms(cfg, key, set(room_select.values))
+                await self._done(interaction, f"ใช้ได้ {len(room_select.values)} ห้อง")
+
+            room_select.callback = on_rooms
+            self.add_item(room_select)
+
+    @property
+    def svc(self) -> dict:
+        return self.cfg.service(self.key) or {}
+
+    def embed(self) -> discord.Embed:
+        svc = self.svc
+        rooms = self.cfg.rooms_for_services([self.key])
+        return discord.Embed(
+            title=f"🏷️ {svc.get('emoji') or ''} {svc.get('name', self.key)}",
+            description=rows_text([
+                ("🔞", "บริการ 18+", (
+                    "ใช่ · ลูกค้าต้องมี Role ยืนยันอายุ (ถ้าตั้งไว้)" if svc.get("adult_only") else "ไม่ใช่"
+                )),
+                ("🔢", "คิดเงิน", (
+                    f"ต่อ{svc.get('unit_label', 'หน่วย')} (กรอกจำนวนตอนเปิดบิล)" if svc.get("per_unit") else "ต่อครั้ง"
+                )),
+                ("🚪", "ห้องที่ใช้ได้", (
+                    ("ทุกห้อง" if len(rooms) == len(self.cfg.rooms) else ", ".join(r["name"] for r in rooms) or "-")
+                    if svc.get("require_room") else "ไม่ต้องใช้ห้อง"
+                )),
+                ("📝", "คำอธิบายในเมนู", svc.get("description") or "-"),
+            ])[:4000],
+            color=COLOR_INFO,
+        )
+
+    async def _done(self, interaction: discord.Interaction, change: str) -> None:
+        await _save(interaction, f"บริการ **{self.svc.get('name', self.key)}**: {change}")
+        view = ServiceTypeView(self.cfg, self.key)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
+    async def _toggle(self, interaction: discord.Interaction, name: str, label: str) -> None:
+        self.svc[name] = not self.svc.get(name)
+        await self._done(interaction, f"{label} → {'เปิด' if self.svc[name] else 'ปิด'}")
+
+    @discord.ui.button(label="18+", emoji="🔞", style=discord.ButtonStyle.secondary, row=2)
+    async def adult(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._toggle(interaction, "adult_only", "บริการ 18+")
+
+    @discord.ui.button(label="คิดต่อหน่วย", emoji="🔢", style=discord.ButtonStyle.secondary, row=2)
+    async def unit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._toggle(interaction, "per_unit", "คิดต่อหน่วย")
+
+    @discord.ui.button(label="คำอธิบาย", emoji="📝", style=discord.ButtonStyle.primary, row=2)
+    async def describe(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        async def done(inter, v):
+            self.svc["description"] = v["description"]
+            self.svc["unit_label"] = v["unit"] or "หน่วย"
+            await self._done(inter, "แก้คำอธิบายในเมนู")
+
+        await interaction.response.send_modal(
+            SimpleModal(
+                "คำอธิบายในเมนู",
+                [
+                    {"name": "description", "label": "คำอธิบายที่ลูกค้าเห็นใน 📜 เมนู", "default": self.svc.get("description") or "", "required": False, "max_length": 150},
+                    {"name": "unit", "label": "ชื่อหน่วย (ใช้เมื่อคิดต่อหน่วย)", "default": self.svc.get("unit_label") or "", "placeholder": "เช่น ช็อต", "required": False, "max_length": 20},
+                ],
+                done,
+            )
+        )
+
+    @discord.ui.button(label="กลับไปบริการ", emoji="⬅️", style=discord.ButtonStyle.secondary, row=4)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        view = ServicesView(self.cfg)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
 
 
 # ------------------------------------------------------------------- VIP
@@ -733,6 +861,7 @@ class OtherView(Section):
     def embed(self) -> discord.Embed:
         c = self.cfg
         embed = discord.Embed(title="🔧 อื่น ๆ", color=COLOR_INFO)
+        embed.add_field(name="ชื่อร้าน (หัวแผง/เมนู)", value=c.shop_name, inline=False)
         embed.add_field(name="เวลาตัดออกงานอัตโนมัติ", value=f"{c.attendance_cutoff_hour:02d}:{c.attendance_cutoff_minute:02d} น.", inline=True)
         embed.add_field(name="โดเนทขั้นต่ำ", value=money(c.get("donate.min_amount", 20)), inline=True)
         embed.add_field(name="% โดเนทที่โฮสต์ได้", value=f"{_num(c.get('donate.staff_percent', 100))}%", inline=True)
@@ -753,13 +882,15 @@ class OtherView(Section):
             don["min_amount"] = _num(_parse_number(v["min"], "โดเนทขั้นต่ำ", minimum=1))
             don["staff_percent"] = _num(_parse_number(v["pct"], "% โดเนท", maximum=100))
             c.data.setdefault("ticket", {})["timeout_minutes"] = int(_parse_number(v["ticket"], "Ticket", minimum=1, maximum=1440))
-            await _save(inter, "แก้ค่าอื่น ๆ (เวลาตัดออกงาน / โดเนท / Ticket)")
+            c.data["shop_name"] = v["shop"]
+            await _save(inter, "แก้ค่าอื่น ๆ (ชื่อร้าน / เวลาตัดออกงาน / โดเนท / Ticket)")
             await self.refresh(inter)
 
         await interaction.response.send_modal(
             SimpleModal(
                 "อื่น ๆ",
                 [
+                    {"name": "shop", "label": "ชื่อร้าน (โพสต์แผงใหม่ถึงจะเปลี่ยน)", "default": c.shop_name, "max_length": 40},
                     {"name": "cutoff", "label": "เวลาตัดออกงานอัตโนมัติ (HH:MM)", "default": f"{c.attendance_cutoff_hour:02d}:{c.attendance_cutoff_minute:02d}", "max_length": 5},
                     {"name": "min", "label": "โดเนทขั้นต่ำ (บาท)", "default": _num(c.get("donate.min_amount", 20)), "max_length": 8},
                     {"name": "pct", "label": "% ที่โฮสต์ได้เมื่อโดเนทให้โฮสต์", "default": _num(c.get("donate.staff_percent", 100)), "max_length": 5},
@@ -783,13 +914,14 @@ BOT_SLOTS = [
     ("role_admin", "role", "🛠️ Role แอดมิน", "roles.admin", False, "ใช้ทุกเมนู · ตั้งค่าร้าน"),
     ("role_reception", "role", "🔑 Role รีเซปชั่น", "roles.reception", True, "แผงรีเซปชั่น · ตรวจสลิป · รับเรื่องลูกค้า"),
     ("role_staff", "role", "💃 Role พนักงาน", "roles.staff", True, "เมนูพนักงาน · เข้างาน · รายชื่อตอนเปิดบิล"),
+    ("role_adult", "role", "🔞 Role ยืนยันอายุ 18+", "roles.adult_verified", True, "ลูกค้าต้องมีถึงเปิดบิลบริการ 18+ ได้ (ไม่ตั้ง = ไม่เช็ก)"),
     ("role_on_duty", "role", "🟢 Role On Duty", "roles.on_duty", False, "บอทให้ตอนเข้างาน ถอดตอนตี 1"),
     ("vip_lace", "role", "💎 Role VIP Lace", "vip:lace", False, "Role ที่บอทให้เมื่อซื้อ VIP Lace"),
     ("vip_desire", "role", "🔥 Role VIP Desire", "vip:desire", False, "Role ที่บอทให้เมื่อซื้อ VIP Desire"),
     ("vip_obsession", "role", "👑 Role VIP Obsession", "vip:obsession", False, "Role ระดับสูงสุด"),
 ]
 # ไม่ตั้งก็ได้ (ส่งเข้าห้องแอดมินแทน / ไม่ใช้ฟีเจอร์นั้น)
-OPTIONAL_SLOTS = {"channels.ticket", "channels.slip", "channels.attendance", "channels.log", "channels.donate", "roles.on_duty", "roles.reception"}
+OPTIONAL_SLOTS = {"channels.ticket", "channels.slip", "channels.attendance", "channels.log", "channels.donate", "roles.on_duty", "roles.reception", "roles.adult_verified"}
 FALLBACK_TO_ADMIN = {"channels.ticket", "channels.slip", "channels.attendance", "channels.log"}
 
 
@@ -823,6 +955,10 @@ def _slot_text(kind: str, ids: list[int], path: str) -> str:
 
 def _missing_slots(cfg) -> int:
     return sum(1 for _, _, _, p, _, _ in BOT_SLOTS if not _slot_ids(cfg, p) and p not in OPTIONAL_SLOTS)
+
+
+def _minutes_text(minutes: int) -> str:
+    return f"{minutes} นาที" if minutes else "ปิด"
 
 
 class BotSetupView(Section):
@@ -906,7 +1042,10 @@ class BotSetupView(Section):
                 ("⌛", "เตือนก่อนหมดเวลา", f"{cfg.before_end_minutes} นาที"),
                 ("🎫", "ปิดตั๋วเมื่อเงียบ", f"{cfg.ticket_timeout_minutes} นาที"),
                 ("💖", "เขียนรีวิวได้ภายใน", f"{cfg.review_window_hours} ชม."),
-                ("🔎", "แจ้งสลิปค้างตรวจ", f"{cfg.slip_review_minutes} นาที"),
+                ("🔎", "แจ้งสลิปค้างตรวจ", _minutes_text(cfg.slip_review_minutes)),
+                ("💃", "เตือนพนักงานยังไม่กดรับงาน", _minutes_text(cfg.staff_accept_minutes)),
+                ("💳", "เตือนลูกค้ายังไม่จ่าย", _minutes_text(cfg.payment_remind_minutes)),
+                ("⛔", "ยกเลิกบิลที่ไม่จ่ายอัตโนมัติ", _minutes_text(cfg.payment_cancel_minutes)),
             ]),
             inline=False,
         )
@@ -989,7 +1128,7 @@ class BotSetupView(Section):
             notify["before_end_minutes"] = int(_parse_number(v["end"], "เตือนก่อนหมด", maximum=180))
             c.data.setdefault("ticket", {})["timeout_minutes"] = int(_parse_number(v["ticket"], "ปิดตั๋ว", minimum=1, maximum=1440))
             c.data.setdefault("review", {})["window_hours"] = int(_parse_number(v["review"], "รีวิว", minimum=1, maximum=720))
-            c.data.setdefault("bill_timeout", {})["slip_review_minutes"] = int(_parse_number(v["slip"], "สลิปค้าง", minimum=1, maximum=1440))
+            c.data.setdefault("bill_timeout", {})["slip_review_minutes"] = int(_parse_number(v["slip"], "สลิปค้าง", maximum=1440))
             await _save(inter, "แก้เวลา & แจ้งเตือน")
             await self.refresh(inter)
 
@@ -1001,7 +1140,36 @@ class BotSetupView(Section):
                     {"name": "end", "label": "เตือนก่อนหมดเวลา (นาที)", "default": c.before_end_minutes, "max_length": 4},
                     {"name": "ticket", "label": "ปิดตั๋วเมื่อเงียบเกิน (นาที)", "default": c.ticket_timeout_minutes, "max_length": 4},
                     {"name": "review", "label": "เขียนรีวิวได้ภายใน (ชั่วโมง)", "default": c.review_window_hours, "max_length": 4},
-                    {"name": "slip", "label": "แจ้งสลิปค้างตรวจเมื่อเกิน (นาที)", "default": c.slip_review_minutes, "max_length": 4},
+                    {"name": "slip", "label": "แจ้งสลิปค้างตรวจเมื่อเกิน (นาที) 0 = ปิด", "default": c.slip_review_minutes, "max_length": 4},
+                ],
+                done,
+            )
+        )
+
+
+    @discord.ui.button(label="เวลาบิลค้าง", emoji="🧾", style=discord.ButtonStyle.secondary, row=3)
+    async def bill_times(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        c = self.cfg
+
+        async def done(inter, v):
+            accept = int(_parse_number(v["accept"], "เตือนพนักงาน", maximum=1440))
+            remind = int(_parse_number(v["remind"], "เตือนลูกค้า", maximum=1440))
+            cancel = int(_parse_number(v["cancel"], "ยกเลิกอัตโนมัติ", maximum=1440))
+            if cancel and remind and cancel <= remind:
+                raise ValueError("เวลายกเลิกอัตโนมัติต้องมากกว่าเวลาเตือนลูกค้า (หรือใส่ 0 = ไม่ยกเลิกเอง)")
+            c.data.setdefault("bill_timeout", {}).update(
+                staff_accept_minutes=accept, payment_remind_minutes=remind, payment_cancel_minutes=cancel
+            )
+            await _save(inter, f"เวลาบิลค้าง: พนักงาน {_minutes_text(accept)} · เตือนจ่าย {_minutes_text(remind)} · ยกเลิกเอง {_minutes_text(cancel)}")
+            await self.refresh(inter)
+
+        await interaction.response.send_modal(
+            SimpleModal(
+                "🧾 เวลาบิลค้าง (0 = ปิด)",
+                [
+                    {"name": "accept", "label": "เตือนเมื่อพนักงานไม่กดรับงาน (นาที)", "default": c.staff_accept_minutes, "max_length": 4},
+                    {"name": "remind", "label": "เตือนลูกค้าที่ยังไม่จ่าย (นาที)", "default": c.payment_remind_minutes, "max_length": 4},
+                    {"name": "cancel", "label": "ยกเลิกบิลที่ไม่จ่ายอัตโนมัติ (นาที)", "default": c.payment_cancel_minutes, "max_length": 4},
                 ],
                 done,
             )

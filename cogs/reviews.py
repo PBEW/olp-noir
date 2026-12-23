@@ -8,7 +8,8 @@ import re
 import discord
 from discord.ext import commands
 
-from core.embeds import COLOR_DANGER, COLOR_INFO, COLOR_OK, COLOR_WARN
+from core.embeds import COLOR_DANGER, COLOR_INFO, COLOR_OK, COLOR_WARN, dm_embed, rows_text
+from core.pricing import job_staff_mentions
 from core.utils import from_iso, is_admin, now_utc, send_dm, to_iso
 
 log = logging.getLogger("olp.reviews")
@@ -147,15 +148,15 @@ class ReviewForm(discord.ui.View):
         embed = discord.Embed(
             title="✍️ แบบประเมินความพึงพอใจ",
             description=(
-                f"บิล `#{self.job['id']}` · {self.cog.cfg.service_names(self.job['services'])}\n"
-                "เลือกคะแนนทั้ง 2 ช่อง แล้วกดปุ่มเขียนข้อความรีวิวค่ะ"
+                f"🧾 บิล `#{self.job['id']}` · {self.cog.cfg.service_names(self.job['services'])}\n\n"
+                "1️⃣ เลือกคะแนนทั้ง 2 ช่อง　2️⃣ กด 📝 **เขียนข้อความรีวิว**"
             ),
             color=COLOR_INFO,
         )
         embed.add_field(
-            name="ความประทับใจ", value="⭐" * self.stars if self.stars else "*ยังไม่เลือก*"
+            name="⭐ ความประทับใจ", value="⭐" * self.stars if self.stars else "*ยังไม่เลือก*"
         )
-        embed.add_field(name="ความแซ่บ", value="🔥" * self.spice if self.spice else "*ยังไม่เลือก*")
+        embed.add_field(name="🔥 ความแซ่บ", value="🔥" * self.spice if self.spice else "*ยังไม่เลือก*")
         return embed
 
     @discord.ui.button(
@@ -192,14 +193,15 @@ class ReviewsCog(commands.Cog):
 
     # ------------------------------------------------------- ส่งคำเชิญรีวิว
     async def send_review_invite(self, job: dict) -> None:
-        embed = discord.Embed(
-            title="💖 ขอบคุณที่ใช้บริการค่ะ",
-            description=(
-                f"บิล `#{job['id']}` · {self.cfg.service_names(job['services'])}\n"
-                f"พนักงาน: <@{job['staff_id']}>\n\n"
-                "ช่วยให้คะแนนและเขียนรีวิวสั้นๆ ให้หน่อยนะคะ 🥰\n"
-                f"*เขียนรีวิวได้ภายใน {self.cfg.review_window_hours} ชั่วโมงหลังจบงาน และรีวิวได้ 1 ครั้งต่อ 1 บิล*"
-            ),
+        embed = dm_embed(
+            "💖 ขอบคุณที่ใช้บริการค่ะ",
+            [
+                ("🧾", "บิล", f"`#{job['id']}`"),
+                ("🛎️", "บริการ", self.cfg.service_names(job["services"])),
+                ("💃", "พนักงาน", job_staff_mentions(job)),
+            ],
+            lead="ช่วยให้คะแนนและเขียนรีวิวสั้นๆ ให้หน่อยนะคะ 🥰",
+            note=f"รีวิวได้ภายใน {self.cfg.review_window_hours} ชั่วโมงหลังจบงาน · 1 บิล รีวิวได้ 1 ครั้ง",
             color=self.cfg.review_color,
         )
         await send_dm(self.bot, job["customer_id"], embed=embed, view=review_invite_view(job["id"]))
@@ -235,7 +237,10 @@ class ReviewsCog(commands.Cog):
     async def record_review(
         self, job: dict, stars: int, spice: int, content: str
     ) -> tuple[bool, str]:
-        if await self.db.review_for_job(job["id"]):
+        # จองบิลก่อน (กดส่งซ้ำ/กดพร้อมกัน = รีวิวเดียว)
+        if await self.db.review_for_job(job["id"]) or not await self.db.execute_count(
+            "UPDATE jobs SET reviewed = 1 WHERE id = ? AND reviewed = 0", (job["id"],)
+        ):
             return False, "บิลนี้มีรีวิวอยู่แล้วค่ะ"
 
         guild = self.bot.get_guild(job["guild_id"])
@@ -262,16 +267,15 @@ class ReviewsCog(commands.Cog):
             status="PENDING",
             created_at=to_iso(now_utc()),
         )
-        await self.db.update_job(job["id"], reviewed=1)
 
         embed = discord.Embed(
             title="📝 รีวิวใหม่รอตรวจสอบ",
-            description=(
-                f"รีวิว `R#{review_id}` · บิล `#{job['id']}`\n"
-                f"ลูกค้า: <@{job['customer_id']}>\n"
-                f"พนักงาน: <@{job['staff_id']}> ({staff_name})\n"
-                f"บริการ: {self.cfg.service_names(job['services'])}"
-            ),
+            description=rows_text([
+                ("📝", "รีวิว", f"`R#{review_id}` · บิล `#{job['id']}`"),
+                ("👤", "ลูกค้า", f"<@{job['customer_id']}>"),
+                ("💃", "พนักงาน", f"<@{job['staff_id']}> ({staff_name})"),
+                ("🛎️", "บริการ", self.cfg.service_names(job["services"])),
+            ]),
             color=COLOR_WARN,
         )
         embed.add_field(name="คะแนน", value="⭐" * stars, inline=True)
@@ -302,24 +306,25 @@ class ReviewsCog(commands.Cog):
             )
             return
 
+        # จองรีวิวก่อนโพสต์ — กดซ้ำ/กดพร้อมกันได้ผลครั้งเดียว ไม่โพสต์รีวิวซ้ำ
+        if not await self._claim(review_id, "APPROVED", interaction.user.id):
+            await interaction.response.send_message("รีวิวนี้มีแอดมินกดไปแล้วค่ะ", ephemeral=True)
+            return
         await interaction.response.defer()
-        embed = await self.build_public_embed(review)
-        posted = await channel.send(embed=embed)
-
-        await self.db.update_review(
-            review_id,
-            status="APPROVED",
-            handled_at=to_iso(now_utc()),
-            handled_by=interaction.user.id,
-            public_msg_id=posted.id,
-        )
+        try:
+            posted = await channel.send(embed=await self.build_public_embed(review))
+        except Exception:
+            await self.db.update_review(review_id, status="PENDING", handled_at=None, handled_by=None)
+            raise
+        await self.db.update_review(review_id, public_msg_id=posted.id)
         await self._finish(interaction, f"✅ อนุมัติแล้ว โดย {interaction.user.mention}", COLOR_OK)
         await send_dm(
             self.bot,
             review["customer_id"],
-            embed=discord.Embed(
-                title="💖 รีวิวของคุณถูกเผยแพร่แล้ว",
-                description=f"ขอบคุณสำหรับรีวิวนะคะ ดูได้ที่ {channel.mention}",
+            embed=dm_embed(
+                "💖 รีวิวของคุณถูกเผยแพร่แล้ว",
+                [("📍", "ดูได้ที่", channel.mention)],
+                lead="ขอบคุณสำหรับรีวิวนะคะ 🥰",
                 color=self.cfg.review_color,
             ),
         )
@@ -333,14 +338,16 @@ class ReviewsCog(commands.Cog):
             await interaction.response.send_message("รีวิวนี้มีแอดมินกดไปแล้วค่ะ", ephemeral=True)
             return
 
+        if not await self._claim(review_id, "REJECTED", interaction.user.id):
+            await interaction.response.send_message("รีวิวนี้มีแอดมินกดไปแล้วค่ะ", ephemeral=True)
+            return
         await interaction.response.defer()
-        await self.db.update_review(
-            review_id,
-            status="REJECTED",
-            handled_at=to_iso(now_utc()),
-            handled_by=interaction.user.id,
-        )
         await self._finish(interaction, f"❌ ปฏิเสธแล้ว โดย {interaction.user.mention}", COLOR_DANGER)
+
+    async def _claim(self, review_id: int, status: str, user_id: int) -> bool:
+        return await self.db.claim(
+            "reviews", review_id, ["PENDING"], status=status, handled_at=to_iso(now_utc()), handled_by=user_id
+        )
 
     async def _finish(self, interaction: discord.Interaction, text: str, color: int) -> None:
         message = interaction.message
@@ -348,7 +355,7 @@ class ReviewsCog(commands.Cog):
             return
         embed = message.embeds[0] if message.embeds else discord.Embed()
         embed.color = color
-        embed.add_field(name="ผลการตรวจสอบ", value=text, inline=False)
+        embed.add_field(name="📋 ผลการตรวจสอบ", value=text, inline=False)
         await message.edit(embed=embed, view=None)
 
     # ------------------------------------------------------ Embed สาธารณะ
@@ -369,13 +376,13 @@ class ReviewsCog(commands.Cog):
         embed = discord.Embed(title="💖 รีวิวจากลูกค้า", color=self.cfg.review_color)
         if avatar_url:
             embed.set_thumbnail(url=avatar_url)
-        embed.add_field(name="คะแนน", value="⭐" * int(review["stars"]), inline=True)
-        embed.add_field(name="ความแซ่บ", value="🔥" * int(review["spice"]), inline=True)
+        embed.add_field(name="⭐ คะแนน", value="⭐" * int(review["stars"]), inline=True)
+        embed.add_field(name="🔥 ความแซ่บ", value="🔥" * int(review["spice"]), inline=True)
         embed.add_field(
-            name="ความประทับใจ", value=f"```\n{(review['content'] or '-')[:900]}\n```", inline=False
+            name="💬 ความประทับใจ", value=f"```\n{(review['content'] or '-')[:900]}\n```", inline=False
         )
-        embed.add_field(name="พนักงาน", value=staff_value, inline=True)
-        embed.add_field(name="บริการที่ใช้", value=review["services"] or "-", inline=True)
+        embed.add_field(name="💃 พนักงาน", value=staff_value, inline=True)
+        embed.add_field(name="🛎️ บริการที่ใช้", value=review["services"] or "-", inline=True)
 
         customer_name = "ลูกค้า"
         if guild is not None:

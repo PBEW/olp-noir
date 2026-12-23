@@ -1,4 +1,7 @@
-"""ระบบเข้างานพนักงาน: ปุ่มเข้างานทำงานวันนี้, Role On Duty, ตัดออกงานทุกคนอัตโนมัติประจำวัน, สรุปชั่วโมง"""
+"""ระบบเข้างานพนักงาน: กดเข้างานครั้งเดียว (เช็คชื่อ), Role On Duty, ตัดออกงานอัตโนมัติ, สรุปชั่วโมง
+
+ไม่มีปุ่มออกงาน — บอทปิดการลงเวลาของทุกคนให้เองตอน attendance.cutoff_hour:cutoff_minute (ค่าเริ่มต้น 01:00)
+"""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,10 +12,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core.cycle import cycle_start_local
-from core.embeds import COLOR_DANGER, COLOR_INFO, COLOR_MAIN, COLOR_OK, COLOR_WARN
+from core.cycle import period_start
+from core.embeds import COLOR_INFO, COLOR_MAIN, COLOR_OK, COLOR_WARN, panel_embed
 from core.utils import (
+    BUSY_TEXT,
     TimeParseError,
+    busy,
     discord_ts,
     display_name,
     fmt_datetime,
@@ -22,7 +27,6 @@ from core.utils import (
     now_utc,
     parse_start_time,
     purge_old_panels,
-    send_dm,
     to_iso,
 )
 
@@ -36,7 +40,7 @@ def fmt_hours(seconds: float) -> str:
 
 def parse_past_time(raw: str, tz) -> dt.datetime:
     """อ่านเวลาที่ผ่านมาแล้ว (ใช้ตอนแอดมินแก้เวลา) — เวลาแบบไม่ระบุวันที่อยู่ในอนาคตจะถือเป็นของเมื่อวาน"""
-    value = parse_start_time(raw, tz)
+    value = parse_start_time(raw, tz, past=True)
     now = now_utc()
     if value > now + dt.timedelta(minutes=1):
         value -= dt.timedelta(days=1)
@@ -50,7 +54,7 @@ class AttendancePanel(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="เข้างานทำงานวันนี้",
+        label="เข้างาน",
         emoji="🟢",
         style=discord.ButtonStyle.success,
         custom_id="olp:attendance:in",
@@ -72,7 +76,7 @@ class AttendancePanel(discord.ui.View):
     @discord.ui.button(
         label="ชั่วโมงของฉัน",
         emoji="🕒",
-        style=discord.ButtonStyle.secondary,
+        style=discord.ButtonStyle.primary,
         custom_id="olp:attendance:hours",
     )
     async def my_hours(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -103,7 +107,7 @@ class AttendanceCog(commands.Cog):
         if self._is_staff(interaction.user):
             return False
         if not self.cfg.staff_role_id:
-            msg = "ยังไม่ได้ตั้งค่า `roles.staff` ใน config.json แจ้งแอดมินก่อนนะคะ"
+            msg = "ยังไม่ได้ตั้ง Role พนักงาน แจ้งแอดมินให้ตั้งที่ ⚙️ ตั้งค่าร้าน → 🧭 ระบบบอท ก่อนนะคะ"
         else:
             msg = "ปุ่มนี้สำหรับพนักงานเท่านั้นค่ะ"
         await interaction.response.send_message(msg, ephemeral=True)
@@ -130,25 +134,44 @@ class AttendanceCog(commands.Cog):
     async def clock_in(self, interaction: discord.Interaction) -> None:
         if await self._deny_if_not_staff(interaction):
             return
+        with busy(f"clock:{interaction.user.id}") as ok:  # กันกดซ้ำแล้วได้ 2 รายการ
+            if not ok:
+                await interaction.response.send_message(BUSY_TEXT, ephemeral=True)
+                return
+            await self._clock_in(interaction)
+
+    async def _clock_in(self, interaction: discord.Interaction) -> None:
         user = interaction.user
         current = await self.db.open_attendance(user.id)
         if current is not None:
-            started = from_iso(current["clock_in"])
             await interaction.response.send_message(
-                f"คุณเข้างานอยู่แล้วตั้งแต่ {discord_ts(started, 'f')} ({discord_ts(started, 'R')}) ค่ะ",
+                f"วันนี้คุณเข้างานแล้วค่ะ ({discord_ts(from_iso(current['clock_in']))}) กดผิด กด ↩️ ยกเลิกเข้างานได้",
                 ephemeral=True,
             )
             return
-
         now = now_utc()
-        row_id = await self.db.create_attendance(interaction.guild_id or self.cfg.guild_id, user.id, to_iso(now))
+        await self.db.create_attendance(interaction.guild_id or self.cfg.guild_id, user.id, to_iso(now))
         await interaction.response.send_message(
-            f"🟢 บันทึกเข้างานวันนี้แล้ว เวลา **{fmt_time(now, self.cfg.tz)}** น. 🤍\n"
-            f"*ไม่ต้องกดออกงาน บอทจะตัดออกงานให้อัตโนมัติตอน {self._cutoff_today():%H:%M} น.*",
+            embed=discord.Embed(
+                title=f"🟢 บันทึกเข้างานแล้ว {fmt_time(now, self.cfg.tz)} น.",
+                description=(
+                    f"> ✂️ ไม่ต้องกดออกงาน บอทตัดให้อัตโนมัติตอน {self.cutoff_label()}\n"
+                    "> ↩️ กดผิด กดยกเลิกเข้างานได้"
+                ),
+                color=COLOR_OK,
+            ),
             ephemeral=True,
         )
         await self._set_on_duty(interaction.guild, user.id, True)
-        await self._notify_admin(f"🟢 <@{user.id}> เข้างานวันนี้ {discord_ts(now)}")
+        await self._notify_admin(f"🟢 <@{user.id}> เข้างาน {discord_ts(now)}")
+
+    async def clocked_in_today(self, *, on_duty_only: bool = False) -> dict[int, dt.datetime]:
+        """{user_id: เวลาเข้างาน} ของวันนี้ (ใช้ตอนเปิดบิล) — on_duty_only = เฉพาะคนที่ยังไม่ถูกตัดออกงาน"""
+        return {
+            r["user_id"]: from_iso(r["clock_in"])
+            for r in await self.working_today()
+            if not on_duty_only or r["clock_out"] is None
+        }
 
     async def cancel_clock_in(self, interaction: discord.Interaction) -> None:
         """ยกเลิกการกดเข้างานวันนี้ (เช่น กดผิด / สุดท้ายไม่ได้มาทำงาน) — ลบรายการทิ้ง"""
@@ -162,7 +185,7 @@ class AttendanceCog(commands.Cog):
         await self.db.execute("DELETE FROM attendance WHERE id = ?", (current["id"],))
         await interaction.response.send_message("↩️ ยกเลิกการเข้างานวันนี้แล้วค่ะ", ephemeral=True)
         await self._set_on_duty(interaction.guild, user.id, False)
-        await self._notify_admin(f"↩️ <@{user.id}> ยกเลิกการเข้างานวันนี้")
+        await self._notify_admin(f"↩️ <@{user.id}> ยกเลิกเข้างาน (กดไว้เมื่อ {discord_ts(from_iso(current['clock_in']))})")
 
     # ------------------------------------------------------------ ชั่วโมง
     async def hours_by_user(
@@ -186,21 +209,21 @@ class AttendanceCog(commands.Cog):
         totals = await self.hours_by_user(start_local, end_local)
         embed = discord.Embed(
             title=title,
-            description=f"ช่วง **{fmt_datetime(start_local, self.cfg.tz)}** ถึง **{fmt_datetime(end_local, self.cfg.tz)}**",
+            description=f"📅 **{fmt_datetime(start_local, self.cfg.tz)}** → **{fmt_datetime(end_local, self.cfg.tz)}**",
             color=COLOR_INFO,
         )
         if not totals:
-            embed.add_field(name="ผลรวม", value="ไม่มีบันทึกเข้างานในช่วงนี้", inline=False)
+            embed.add_field(name="📭 ผลรวม", value="ไม่มีบันทึกเข้างานในช่วงนี้", inline=False)
             return embed
 
         guild = self.bot.get_guild(self.cfg.guild_id)
         lines = []
         for user_id, (seconds, count) in sorted(totals.items(), key=lambda kv: kv[1][0], reverse=True):
             name = await display_name(self.bot, guild, user_id)
-            lines.append(f"• **{name}** — {fmt_hours(seconds)} ({int(count)} วัน)")
-        embed.add_field(name="แยกตามพนักงาน", value="\n".join(lines)[:1024], inline=False)
+            lines.append(f"💃 **{name}**\n┗ ⏱️ {fmt_hours(seconds)} · {int(count)} วัน")
+        embed.add_field(name="👥 แยกตามพนักงาน", value="\n".join(lines)[:1024], inline=False)
         embed.add_field(
-            name="รวมทั้งหมด", value=fmt_hours(sum(v[0] for v in totals.values())), inline=False
+            name="🧮 รวมทั้งหมด", value=f"**{fmt_hours(sum(v[0] for v in totals.values()))}**", inline=False
         )
         return embed
 
@@ -208,27 +231,30 @@ class AttendanceCog(commands.Cog):
         if await self._deny_if_not_staff(interaction):
             return
         now_local = dt.datetime.now(self.cfg.tz)
-        start = cycle_start_local(now_local, self.cfg)
+        start = await period_start(self.db, self.cfg, now_local)
         totals = await self.hours_by_user(start, now_local, interaction.user.id)
         seconds, count = totals.get(interaction.user.id, [0.0, 0])
 
-        embed = discord.Embed(title="🕒 ชั่วโมงงานของคุณ (รอบปัจจุบัน)", color=COLOR_MAIN)
-        embed.add_field(name="ตั้งแต่", value=fmt_datetime(start, self.cfg.tz), inline=True)
-        embed.add_field(name="รวม", value=f"**{fmt_hours(seconds)}** ({int(count)} วัน)", inline=True)
+        embed = discord.Embed(
+            title="🕒 ชั่วโมงงานของคุณ · รอบปัจจุบัน",
+            description=f"## {fmt_hours(seconds)}\n┗ {int(count)} วัน · ตั้งแต่ {fmt_datetime(start, self.cfg.tz)}",
+            color=COLOR_MAIN,
+        )
         current = await self.db.open_attendance(interaction.user.id)
         embed.add_field(
-            name="สถานะ",
+            name="📌 สถานะวันนี้",
             value=(
-                f"🟢 เข้างานวันนี้แล้ว ({discord_ts(from_iso(current['clock_in']), 'R')})"
-                if current
-                else "⚪ วันนี้ยังไม่ได้กดเข้างาน"
+                f"🟢 เข้างานแล้ว ({discord_ts(from_iso(current['clock_in']))})" if current else "⚪ ยังไม่ได้กดเข้างาน"
             ),
             inline=False,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     # ------------------------------------------- ตัดออกงานทุกคนประจำวัน
-    def _last_cutoff(self) -> dt.datetime:
+    def cutoff_label(self) -> str:
+        return f"{self.cfg.attendance_cutoff_hour:02d}:{self.cfg.attendance_cutoff_minute:02d} น."
+
+    def workday_start(self) -> dt.datetime:
         """เวลาตัดออกงานครั้งล่าสุดที่ผ่านมาแล้ว = จุดเริ่มของวันทำงานนี้"""
         cutoff = self._cutoff_today()
         return cutoff if dt.datetime.now(self.cfg.tz) >= cutoff else cutoff - dt.timedelta(days=1)
@@ -263,22 +289,30 @@ class AttendanceCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def _daily_cutoff(self) -> None:
-        cutoff = self._cutoff_today()
-        today = cutoff.date().isoformat()
-        if dt.datetime.now(self.cfg.tz) < cutoff or await self.db.get_meta("attendance_cutoff_last") == today:
-            return
-        await self.db.set_meta("attendance_cutoff_last", today)
-
+        """ปิดการลงเวลาที่เข้างานก่อนเวลาตัดล่าสุด แล้วส่งสรุปคนเข้างานของคืนนั้น 1 ครั้ง"""
+        cutoff = self.workday_start()
         guild = self.bot.get_guild(self.cfg.guild_id)
         for row in await self.db.all_open_attendance():
-            if from_iso(row["clock_in"]) >= cutoff:
-                continue  # เข้างานหลังเวลาตัดของวันนี้ ให้ไปตัดรอบหน้า
+            clock_in = from_iso(row["clock_in"])
+            if clock_in >= cutoff:
+                continue  # เข้างานหลังเวลาตัดล่าสุด ให้ไปตัดรอบหน้า
+            # ปิดที่ "เวลาตัดแรกหลังเข้างาน" ไม่ใช่เวลาตัดล่าสุด — ถ้าบอทดับข้ามวัน จะได้ไม่นับชั่วโมงเกินเป็นวันๆ
             await self.db.update_attendance(
-                row["id"], clock_out=to_iso(cutoff), auto_closed=1, note="ตัดออกงานอัตโนมัติประจำวัน"
+                row["id"],
+                clock_out=to_iso(self._cutoff_after(clock_in)),
+                auto_closed=1,
+                note="ตัดออกงานอัตโนมัติประจำวัน",
             )
             await self._set_on_duty(guild, row["user_id"], False)
             await self._log_to_sheet(await self.db.get_attendance(row["id"]))
 
+        today = cutoff.date().isoformat()
+        last = await self.db.get_meta("attendance_cutoff_last")
+        if last == today:
+            return
+        await self.db.set_meta("attendance_cutoff_last", today)
+        if last is None:
+            return  # เปิดบอทครั้งแรก ยังไม่มีคืนที่ต้องสรุป
         await self._notify_admin(embed=await self.night_summary_embed(cutoff))
         log.info("ตัดออกงานประจำวัน %s", today)
 
@@ -290,18 +324,21 @@ class AttendanceCog(commands.Cog):
             (to_iso(start), to_iso(cutoff)),
         )
         first_in: dict[int, dt.datetime] = {}
+        worked: dict[int, float] = defaultdict(float)
         for r in rows:
-            first_in.setdefault(r["user_id"], from_iso(r["clock_in"]))
+            clock_in = from_iso(r["clock_in"])
+            first_in.setdefault(r["user_id"], clock_in)
+            worked[r["user_id"]] += ((from_iso(r["clock_out"]) or cutoff) - clock_in).total_seconds()
 
         night = start.date().strftime("%d/%m/%Y")
-        embed = discord.Embed(title=f"📋 สรุปคนเข้างาน · คืนวันที่ {night}", color=COLOR_INFO)
+        embed = discord.Embed(title=f"✂️ ตัดยอดเข้างาน · คืนวันที่ {night}", color=COLOR_INFO)
         if not first_in:
             embed.description = "คืนนี้ไม่มีพนักงานกดเข้างานค่ะ"
             return embed
         embed.description = "\n".join(
-            f"• <@{uid}> — เข้างาน {fmt_time(t, self.cfg.tz)} น." for uid, t in first_in.items()
+            f"💃 <@{uid}>　🟢 {fmt_time(t, self.cfg.tz)} น.　⏱️ {fmt_hours(worked[uid])}" for uid, t in first_in.items()
         )[:4000]
-        embed.set_footer(text=f"รวม {len(first_in)} คน · ตัดออกงานทุกคนอัตโนมัติแล้ว")
+        embed.set_footer(text=f"รวม {len(first_in)} คน · ตัดออกงานทุกคนอัตโนมัติแล้ว ({self.cutoff_label()})")
         return embed
 
     # ------------------------------------------------------------ helpers
@@ -323,14 +360,14 @@ class AttendanceCog(commands.Cog):
                 fmt_datetime(start, tz),
                 fmt_datetime(end, tz),
                 await display_name(self.bot, guild, row["user_id"]),
-                str(row["user_id"]),
+                f"'{row['user_id']}",  # ' นำหน้า = เก็บเป็นข้อความ ไม่ให้ Google Sheets ปัดเลข ID
                 round((end - start).total_seconds() / 3600, 2),
                 row.get("note") or "",
             ]
         )
 
     # ---------------------------------------------------------- คำสั่ง
-    @app_commands.command(name="panel_attendance", description="โพสต์แผงเข้างาน/ออกงานสำหรับพนักงาน (แอดมิน)")
+    @app_commands.command(name="panel_attendance", description="โพสต์แผงลงเวลาสำหรับพนักงาน (แอดมิน)")
     async def panel_attendance(self, interaction: discord.Interaction) -> None:
         if not is_admin(interaction.user, self.cfg.admin_role_id):
             await interaction.response.send_message("เฉพาะแอดมินเท่านั้นค่ะ", ephemeral=True)
@@ -339,14 +376,18 @@ class AttendanceCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         removed = await purge_old_panels(interaction.channel, self.bot.user.id, "olp:attendance:")
 
-        embed = discord.Embed(
-            title="🕒 OLP-Noir · ลงเวลาทำงาน",
-            description=(
-                "🟢 **เข้างานทำงานวันนี้** — กดเมื่อมาทำงาน (ไม่ต้องกดออกงาน)\n"
-                "🕒 **ชั่วโมงของฉัน** — ดูชั่วโมงสะสมของรอบนี้\n\n"
-                f"*บอทตัดออกงานทุกคนอัตโนมัติตอน {self._cutoff_today():%H:%M} น. ค่ะ*"
-            ),
-            color=COLOR_MAIN,
+        embed = panel_embed(
+            f"🕒 {self.cfg.shop_name} · ลงเวลาทำงาน",
+            "กดปุ่มได้เลย ผลลัพธ์จะเห็นเฉพาะคุณ",
+            [
+                ("🕒 ลงเวลา", [
+                    ("🟢 เข้างาน", "กดครั้งเดียวเมื่อมาทำงาน"),
+                    ("↩️ ยกเลิกเข้างาน", "กดผิด กดยกเลิกได้"),
+                    ("🕒 ชั่วโมงของฉัน", "ดูชั่วโมงสะสมของรอบนี้"),
+                ]),
+            ],
+            footer=f"ไม่ต้องกดออกงาน บอทตัดให้อัตโนมัติทุก {self.cutoff_label()}",
+            guild=interaction.guild,
         )
         await interaction.channel.send(embed=embed, view=AttendancePanel())
 
@@ -360,30 +401,32 @@ class AttendanceCog(commands.Cog):
     async def working_today(self) -> list[dict]:
         """การเข้างานของวันทำงานนี้ (ตั้งแต่เวลาตัดออกงานครั้งล่าสุด) — 1 แถวต่อคน เรียงตามเวลาเข้า"""
         rows = await self.db.fetchall(
-            "SELECT * FROM attendance WHERE clock_in >= ? ORDER BY clock_in", (to_iso(self._last_cutoff()),)
+            "SELECT * FROM attendance WHERE clock_in >= ? ORDER BY clock_in", (to_iso(self.workday_start()),)
         )
         seen: dict[int, dict] = {}
         for r in rows:
             seen.setdefault(r["user_id"], r)
         return list(seen.values())
 
-    async def on_duty_embed(self) -> discord.Embed:
-        """คนที่กดเข้างานในวันทำงานนี้ (ตั้งแต่เวลาตัดออกงานครั้งล่าสุด)"""
-        rows = await self.db.fetchall(
-            "SELECT * FROM attendance WHERE clock_in >= ? ORDER BY clock_in", (to_iso(self._last_cutoff()),)
-        )
+    async def today_embed(self) -> discord.Embed:
+        """คนที่มาทำงานวันนี้ + เวลาเข้างาน"""
+        rows = await self.working_today()
         if not rows:
-            return discord.Embed(description="วันนี้ยังไม่มีพนักงานกดเข้างานค่ะ", color=COLOR_MAIN)
-        lines = [f"• <@{r['user_id']}> — เข้างาน {fmt_time(from_iso(r['clock_in']), self.cfg.tz)} น." for r in rows]
+            return discord.Embed(
+                title="🟢 มาทำงานวันนี้", description="วันนี้ยังไม่มีพนักงานกดเข้างานค่ะ ☕", color=COLOR_MAIN
+            )
+        lines = [f"💃 <@{r['user_id']}>　🕒 {discord_ts(from_iso(r['clock_in']))}" for r in rows]
         embed = discord.Embed(
-            title=f"👥 คนมาทำงานวันนี้ ({len(rows)} คน)", description="\n".join(lines)[:4000], color=COLOR_OK
+            title=f"🟢 มาทำงานวันนี้ ({len(rows)} คน)", description="\n".join(lines)[:4000], color=COLOR_OK
         )
-        embed.set_footer(text=f"ตัดออกงานอัตโนมัติ {self._cutoff_after(now_utc()):%H:%M} น.")
+        embed.set_footer(
+            text=f"นับตั้งแต่ {fmt_datetime(self.workday_start(), self.cfg.tz)} · ตัดออกงานทุก {self.cutoff_label()}"
+        )
         return embed
 
     @app_commands.command(name="on_duty", description="ดูว่าวันนี้ใครมาทำงานบ้าง")
     async def on_duty_command(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(embed=await self.on_duty_embed(), ephemeral=True)
+        await interaction.response.send_message(embed=await self.today_embed(), ephemeral=True)
 
     @app_commands.command(name="attendance_report", description="สรุปชั่วโมงงานพนักงานของรอบปัจจุบัน (แอดมิน)")
     async def attendance_report(self, interaction: discord.Interaction) -> None:
@@ -396,7 +439,7 @@ class AttendanceCog(commands.Cog):
     async def current_hours_embed(self) -> discord.Embed:
         now_local = dt.datetime.now(self.cfg.tz)
         return await self.build_hours_summary(
-            cycle_start_local(now_local, self.cfg), now_local, title="🕒 ชั่วโมงงานรอบปัจจุบัน"
+            await period_start(self.db, self.cfg, now_local), now_local, title="🕒 ชั่วโมงงานรอบปัจจุบัน"
         )
 
     @app_commands.command(name="attendance_fix", description="แก้เวลาเข้างานล่าสุด หรือเพิ่มวันที่ลืมกดเข้างาน (แอดมิน)")

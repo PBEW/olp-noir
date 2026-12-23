@@ -172,6 +172,27 @@ CREATE TABLE IF NOT EXISTS daily_checkin (
     PRIMARY KEY (day, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS staff_payout (
+    user_id      INTEGER PRIMARY KEY,
+    bank         TEXT NOT NULL,
+    account_no   TEXT NOT NULL,
+    account_name TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS withdrawals (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    amount       REAL    NOT NULL,
+    purpose      TEXT    NOT NULL,
+    note         TEXT,
+    admin_id     INTEGER NOT NULL,
+    status       TEXT    NOT NULL DEFAULT 'ACTIVE',   -- ACTIVE | CANCELLED
+    created_at   TEXT    NOT NULL,
+    cancelled_at TEXT,
+    cancelled_by INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_withdrawals_time ON withdrawals(created_at);
 CREATE INDEX IF NOT EXISTS idx_attendance_user ON attendance(user_id, clock_out);
 CREATE INDEX IF NOT EXISTS idx_attendance_in ON attendance(clock_in);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
@@ -204,6 +225,7 @@ class Database:
                 "group_id": "INTEGER",                        # บิลที่เปิดพร้อมกันเป็นกลุ่ม (เลขบิลแรก)
                 "co_customers": "TEXT",                       # JSON list ลูกค้าคนอื่นในบิล (customer_id = คนจ่าย)
                 "backfilled": "INTEGER NOT NULL DEFAULT 0",   # 1 = คีย์บิลย้อนหลัง
+                "accepted_by": "TEXT NOT NULL DEFAULT '[]'",  # JSON list พนักงานที่กดรับงานแล้ว (ครบทุกคนจึงส่งยอดให้ลูกค้า)
             },
             "vip_orders": {
                 "seller_id": "INTEGER",                       # พนักงานที่แนะนำ (ได้ค่าคอม)
@@ -229,6 +251,13 @@ class Database:
         cur = await self.conn.execute(sql, tuple(params))
         await self.conn.commit()
         return cur.lastrowid or 0
+
+    async def execute_count(self, sql: str, params: Iterable[Any] = ()) -> int:
+        """เหมือน execute แต่คืนจำนวนแถวที่เปลี่ยน — ใช้กับ UPDATE แบบมีเงื่อนไข (กันกดซ้ำ/กดชนกัน)"""
+        assert self.conn is not None
+        cur = await self.conn.execute(sql, tuple(params))
+        await self.conn.commit()
+        return cur.rowcount
 
     async def fetchone(self, sql: str, params: Iterable[Any] = ()) -> dict | None:
         assert self.conn is not None
@@ -261,6 +290,7 @@ class Database:
     def _decode_job(job: dict) -> dict:
         job["services"] = json.loads(job["services"])
         job["quota_services"] = json.loads(job["quota_services"] or "[]")
+        job["accepted_by"] = [int(x) for x in json.loads(job.get("accepted_by") or "[]")]
         return job
 
     async def get_job(self, job_id: int) -> dict | None:
@@ -269,6 +299,44 @@ class Database:
 
     async def update_job(self, job_id: int, **fields: Any) -> None:
         await self._update("jobs", job_id, fields)
+
+    async def claim(self, table: str, row_id: int, from_statuses: Iterable[str], **fields: Any) -> bool:
+        """เปลี่ยนสถานะแบบมีเงื่อนไข — True เฉพาะคนแรกที่ทำสำเร็จ (สองคนกดพร้อมกันจะไม่ทำซ้ำ)"""
+        statuses = list(from_statuses)
+        assign = ", ".join(f"{k} = ?" for k in fields)
+        holders = ", ".join("?" for _ in statuses)
+        return (
+            await self.execute_count(
+                f"UPDATE {table} SET {assign} WHERE id = ? AND status IN ({holders})",
+                (*fields.values(), row_id, *statuses),
+            )
+            > 0
+        )
+
+    async def claim_job(self, job_id: int, from_statuses: Iterable[str], **fields: Any) -> bool:
+        return await self.claim("jobs", job_id, from_statuses, **fields)
+
+    async def add_acceptance(self, job_id: int, staff_id: int) -> bool:
+        """บันทึกว่าพนักงานคนนี้รับงานแล้ว — False ถ้าบิลไม่ได้รอรับงานแล้ว หรือเคยกดไปแล้ว"""
+        return (
+            await self.execute_count(
+                "UPDATE jobs SET accepted_by = json_insert(COALESCE(accepted_by, '[]'), '$[#]', ?) "
+                "WHERE id = ? AND status = 'PENDING_STAFF' AND NOT EXISTS "
+                "(SELECT 1 FROM json_each(COALESCE(accepted_by, '[]')) WHERE value = ?)",
+                (staff_id, job_id, staff_id),
+            )
+            > 0
+        )
+
+    async def child_jobs(self, parent_id: int, statuses: Iterable[str]) -> list[dict]:
+        """บิลต่อเวลาของบิลนี้ที่อยู่ในสถานะที่ระบุ"""
+        statuses = list(statuses)
+        holders = ", ".join("?" for _ in statuses)
+        rows = await self.fetchall(
+            f"SELECT * FROM jobs WHERE parent_job_id = ? AND status IN ({holders}) ORDER BY id",
+            (parent_id, *statuses),
+        )
+        return [self._decode_job(row) for row in rows]
 
     async def jobs_by_status(self, statuses: Iterable[str]) -> list[dict]:
         statuses = list(statuses)
@@ -453,8 +521,16 @@ class Database:
     async def get_pending_slip(self, user_id: int) -> dict | None:
         return await self.fetchone("SELECT * FROM pending_slips WHERE user_id = ?", (user_id,))
 
-    async def clear_pending_slip(self, user_id: int) -> None:
-        await self.execute("DELETE FROM pending_slips WHERE user_id = ?", (user_id,))
+    async def clear_pending_slip(self, user_id: int, kind: str | None = None, ref_id: int | None = None) -> bool:
+        """ลบช่องรอสลิป — ถ้าระบุ kind/ref_id จะลบเฉพาะเมื่อยังชี้ไปที่รายการนั้น (ไม่ลบของบิลอื่น)"""
+        if kind is None:
+            return await self.execute_count("DELETE FROM pending_slips WHERE user_id = ?", (user_id,)) > 0
+        return (
+            await self.execute_count(
+                "DELETE FROM pending_slips WHERE user_id = ? AND kind = ? AND ref_id = ?", (user_id, kind, ref_id)
+            )
+            > 0
+        )
 
     # ---------------------------------------------------------- attendance
     async def open_attendance(self, user_id: int) -> dict | None:
@@ -510,6 +586,44 @@ class Database:
             (start_iso, end_iso),
         )
 
+    # ----------------------------------------------------------- เบิกเงิน
+    async def create_withdrawal(self, **fields: Any) -> int:
+        cols = ", ".join(fields)
+        marks = ", ".join("?" for _ in fields)
+        return await self.execute(f"INSERT INTO withdrawals ({cols}) VALUES ({marks})", tuple(fields.values()))
+
+    async def get_withdrawal(self, wid: int) -> dict | None:
+        return await self.fetchone("SELECT * FROM withdrawals WHERE id = ?", (wid,))
+
+    async def withdrawals_between(self, start_iso: str, end_iso: str) -> list[dict]:
+        return await self.fetchall(
+            "SELECT * FROM withdrawals WHERE status = 'ACTIVE' AND created_at >= ? AND created_at < ? ORDER BY id",
+            (start_iso, end_iso),
+        )
+
+    async def cancel_withdrawal(self, wid: int, admin_id: int, now_iso: str) -> bool:
+        """ยกเลิกรายการเบิก (กดซ้ำ/กดพร้อมกันได้ผลครั้งเดียว)"""
+        return bool(await self.execute_count(
+            "UPDATE withdrawals SET status = 'CANCELLED', cancelled_at = ?, cancelled_by = ? "
+            "WHERE id = ? AND status = 'ACTIVE'",
+            (now_iso, admin_id, wid),
+        ))
+
+    # -------------------------------------------------------- staff payout
+    async def get_payout(self, user_id: int) -> dict | None:
+        return await self.fetchone("SELECT * FROM staff_payout WHERE user_id = ?", (user_id,))
+
+    async def all_payouts(self) -> dict[int, dict]:
+        return {row["user_id"]: row for row in await self.fetchall("SELECT * FROM staff_payout")}
+
+    async def set_payout(self, user_id: int, bank: str, account_no: str, account_name: str, updated_at: str) -> None:
+        await self.execute(
+            "INSERT INTO staff_payout (user_id, bank, account_no, account_name, updated_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET bank = excluded.bank, account_no = excluded.account_no, "
+            "account_name = excluded.account_name, updated_at = excluded.updated_at",
+            (user_id, bank, account_no, account_name, updated_at),
+        )
+
     # ---------------------------------------------------------------- meta
     async def get_meta(self, key: str, default: str | None = None) -> str | None:
         row = await self.fetchone("SELECT value FROM meta WHERE key = ?", (key,))
@@ -521,3 +635,7 @@ class Database:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+    async def delete_meta(self, *keys: str) -> None:
+        for key in keys:
+            await self.execute("DELETE FROM meta WHERE key = ?", (key,))

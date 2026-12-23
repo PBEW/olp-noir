@@ -24,8 +24,9 @@ STATUS_LABEL = {
 }
 
 
-def menu_item(title: str, desc: str) -> str:
-    return f"{title}\n-# {desc}" if desc else title
+def menu_item(title: str, desc: str = "") -> str:
+    """ปุ่ม 1 รายการในแผง: ชื่อปุ่มตัวหนา + คำอธิบายสั้นบรรทัดถัดไป (อ่านง่ายบนมือถือ)"""
+    return f"**{title}**\n┗ {desc}" if desc else f"**{title}**"
 
 
 def rows_text(rows) -> str:
@@ -50,78 +51,112 @@ def panel_embed(
     if guild is not None and guild.icon:
         embed.set_thumbnail(url=guild.icon.url)
     for name, body in sections:
-        value = body if isinstance(body, str) else "\n".join(menu_item(f"**{t}**", d) for t, d in body)
+        value = body if isinstance(body, str) else "\n".join(menu_item(t, d) for t, d in body)
         embed.add_field(name=name[:256], value=value[:1024] or "-", inline=False)
     if footer:
         embed.set_footer(text=footer)
     return embed
 
 
+# ------------------------------------------------------------ ข้อความ DM
+def dm_embed(
+    title: str,
+    rows: list[tuple[str, str, str]] = (),
+    *,
+    lead: str | None = None,
+    note: str | None = None,
+    color: int = COLOR_MAIN,
+    footer: str | None = None,
+) -> discord.Embed:
+    """รูปแบบมาตรฐานของข้อความแจ้งเตือน (DM) — หัวข้อ · ข้อความนำ · รายการ ไอคอน+หัวข้อ+ค่า · กล่องหมายเหตุ
+
+    rows = [(ไอคอน, หัวข้อ, ค่า), ...] เช่น ("🧾", "บิล", "`#12`")
+    """
+    parts = []
+    if lead:
+        parts.append(lead)
+    if rows:
+        parts.append(rows_text(rows))
+    if note:
+        parts.append("\n".join(f"> {line}" for line in note.splitlines()))
+    embed = discord.Embed(title=title, description="\n\n".join(parts)[:4096] or None, color=color)
+    if footer:
+        embed.set_footer(text=footer)
+    return embed
+
+
+# ---------------------------------------------------------------- บิล
 def job_embed(cfg: Config, job: dict, *, title: str, color: int = COLOR_MAIN) -> discord.Embed:
     start = from_iso(job["start_time"])
     end = from_iso(job["end_time"])
     tz = cfg.tz
 
     embed = discord.Embed(title=title, color=color)
-    embed.add_field(name="เลขที่บิล", value=f"`#{job['id']}`", inline=True)
-    embed.add_field(name="สถานะ", value=STATUS_LABEL.get(job["status"], job["status"]), inline=True)
+    embed.add_field(name="🧾 เลขที่บิล", value=f"`#{job['id']}`", inline=True)
+    embed.add_field(name="📌 สถานะ", value=STATUS_LABEL.get(job["status"], job["status"]), inline=True)
     embed.add_field(
-        name="ประเภท",
+        name="🏷️ ประเภท",
         value="⏱️ ต่อเวลา" if job["job_type"] == "EXTEND" else "🧾 บิลปกติ",
         inline=True,
     )
     customers = job_customer_ids(job)
     embed.add_field(
-        name="ลูกค้า" if len(customers) == 1 else f"ลูกค้า ({len(customers)} คน · 💳 = คนจ่าย)",
+        name="👤 ลูกค้า" if len(customers) == 1 else f"👤 ลูกค้า ({len(customers)} คน · 💳 = คนจ่าย)",
         value=job_customer_mentions(job),
         inline=True,
     )
     staff_ids = job_staff_ids(job)
     embed.add_field(
-        name="พนักงาน" if len(staff_ids) == 1 else f"พนักงาน ({len(staff_ids)} คน)",
+        name="💃 พนักงาน" if len(staff_ids) == 1 else f"💃 พนักงาน ({len(staff_ids)} คน)",
         value=", ".join(f"<@{sid}>" for sid in staff_ids),
         inline=True,
     )
-    embed.add_field(name="ห้อง", value=cfg.room_name(job.get("room")), inline=True)
-    embed.add_field(name="บริการ", value=cfg.service_names(job["services"]), inline=False)
+    embed.add_field(name="🚪 ห้อง", value=cfg.room_name(job.get("room")), inline=True)
+    embed.add_field(name="🛎️ บริการ", value=cfg.service_names(job["services"]), inline=False)
     embed.add_field(
-        name="เวลา",
+        name="🕒 เวลา",
         value=(
-            f"เริ่ม {discord_ts(start)} → จบ {discord_ts(end)}\n"
-            f"({fmt_datetime(start, tz)} - {job['duration_minutes']} นาที)"
+            f"🟢 เริ่ม {discord_ts(start)}　🔴 จบ {discord_ts(end)}\n"
+            f"┗ {fmt_datetime(start, tz)} · {job['duration_minutes']} นาที"
         ),
         inline=False,
     )
     tier = job.get("vip_tier")
     tier_note = f" · {cfg.vip_tier_name(tier)} {(cfg.vip_tier(tier) or {}).get('emoji', '')}" if tier else ""
     embed.add_field(
-        name="ยอดชำระ",
+        name="💰 ยอดชำระ",
         value=f"**{money(job['total_price'])}**" + tier_note,
         inline=True,
     )
     if job.get("quota_services"):
         embed.add_field(
-            name="ใช้สิทธิ์ฟรีเดือนนี้",
+            name="🎟️ ใช้สิทธิ์ฟรีเดือนนี้",
             value=cfg.service_names(job["quota_services"]),
             inline=True,
         )
     if job.get("note"):
-        embed.add_field(name="หมายเหตุ", value=job["note"], inline=False)
+        embed.add_field(name="📝 หมายเหตุ", value=job["note"], inline=False)
     return embed
 
 
 def payment_embed(cfg: Config, *, title: str, description: str, amount: float) -> discord.Embed:
     embed = discord.Embed(title=title, description=description, color=COLOR_GOLD)
-    embed.add_field(name="ยอดที่ต้องชำระ", value=f"**{money(amount)}**", inline=False)
+    embed.add_field(name="💰 ยอดที่ต้องชำระ", value=f"**{money(amount)}**", inline=False)
 
     account = cfg.get("payment.account_name")
     promptpay = cfg.get("payment.promptpay")
     if account or promptpay:
         embed.add_field(
-            name="ช่องทางชำระเงิน",
-            value=f"พร้อมเพย์: `{promptpay}`\nชื่อบัญชี: {account}",
+            name="🏦 ช่องทางชำระเงิน",
+            value=f"พร้อมเพย์ `{promptpay}`\n┗ ชื่อบัญชี {account}",
             inline=False,
         )
+
+    embed.add_field(
+        name="📌 ขั้นตอน",
+        value="1️⃣ สแกน QR / โอนตามยอด\n2️⃣ ส่ง**ภาพสลิป**ใน DM นี้\n3️⃣ กด **ยืนยันส่งสลิป** แล้วรอแอดมินตรวจ",
+        inline=False,
+    )
 
     qr = cfg.get("payment.qr_image_url")
     if qr and str(qr).startswith(("http://", "https://")):
@@ -129,3 +164,19 @@ def payment_embed(cfg: Config, *, title: str, description: str, amount: float) -
 
     embed.set_footer(text=cfg.get("payment.note", "ส่งภาพสลิปกลับมาที่ DM นี้ได้เลยค่ะ"))
     return embed
+
+
+def split_embed(embed: discord.Embed, *, max_chars: int = 5500, max_fields: int = 25) -> list[discord.Embed]:
+    """แบ่ง embed ที่ยาวเกินลิมิต Discord (6000 ตัวอักษร / 25 field) เป็นหลายอัน — ส่งต่อกันได้ไม่ error"""
+    if len(embed) <= max_chars and len(embed.fields) <= max_fields:
+        return [embed]
+    fields = [(f.name, f.value, f.inline) for f in embed.fields]  # copy() ใช้ list field ร่วมกัน ต้องเก็บไว้ก่อน
+    first = discord.Embed.from_dict({k: v for k, v in embed.to_dict().items() if k != "fields"})
+    parts = [first]
+    for name, value, inline in fields:
+        cur = parts[-1]
+        if len(cur) + len(name) + len(value) > max_chars or len(cur.fields) >= max_fields:
+            cur = discord.Embed(title=f"{embed.title or ''} (ต่อ)"[:256], color=embed.color)
+            parts.append(cur)
+        cur.add_field(name=name, value=value, inline=inline)
+    return parts
