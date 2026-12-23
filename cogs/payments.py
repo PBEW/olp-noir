@@ -671,6 +671,8 @@ class PaymentsCog(commands.Cog):
                     continue
                 if not await self._once(f"stale:staff:{jid}"):
                     continue
+                from .reception import accept_view  # import ตรงนี้กัน import วนกัน
+
                 waiting = [s for s in job_staff_ids(job) if s not in job["accepted_by"]]
                 for sid in waiting:
                     await send_dm(
@@ -679,9 +681,10 @@ class PaymentsCog(commands.Cog):
                         embed=dm_embed(
                             "⏳ มีงานรอคุณกดรับ",
                             [("🧾", "บิล", f"`#{jid}`"), ("🕒", "เริ่ม", f"<t:{int(from_iso(job['start_time']).timestamp())}:t>")],
-                            note="เลื่อนขึ้นไปที่ข้อความ 🔔 มีงานใหม่ แล้วกด **รับงาน** หรือ **ปฏิเสธงาน** นะคะ",
+                            note="กด **รับงาน** หรือ **ปฏิเสธงาน** ด้านล่างได้เลยค่ะ",
                             color=COLOR_WARN,
                         ),
+                        view=accept_view(jid),
                     )
                 await self.notify_admin_text(
                     f"⏳ บิล `#{jid}` รอ {' '.join(f'<@{s}>' for s in waiting)} กดรับงานเกิน {_minutes(staff_wait)} นาทีแล้ว "
