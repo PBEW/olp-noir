@@ -3,6 +3,8 @@
 ชีตบัญชีรายเดือน (บัญชี_YYYY-MM): บิล + โดเนท + ขาย VIP รวมในตารางเดียว A:P (คอลัมน์ B = รอบตัดยอดรายสัปดาห์)
   + กล่องสรุปด้านขวา Q:S (ยอดทั้งเดือน และยอดที่ต้องโอนพนักงานแยกตามรอบ)
 ชีต Attendance: บันทึกเข้างานรายวัน
+ชีต เบิกเงิน: เงินร้านที่แอดมินเบิกไปใช้ (หักจากรายได้ร้านในกล่องสรุปของเดือนนั้น)
+ชีต บัญชีพนักงาน: บัญชีรับเงินที่พนักงานใส่เอง (กล่องสรุปดึงไปแสดงข้างยอดที่ต้องโอน)
 ทุกชีตจัดรูปแบบให้อ่านง่าย (หัวตารางสีดำ-ทอง, แยกสีคอลัมน์เงิน, ไฮไลต์บิลต่อเวลา, ปุ่มตัวกรอง)
 สั่งจัดรูปแบบใหม่ได้ด้วย /sheets_format
 """
@@ -37,21 +39,50 @@ HEADERS = [
     "หมายเหตุ",                 # P
 ]
 
-# กล่องสรุปด้านขวา (คอลัมน์ Q:S)
-SUMMARY_BLOCK = [
-    ["📊 สรุปเดือนนี้", "", ""],
-    ["💰 ยอดรวม (In)", "=SUM(K2:K)", ""],
-    ["💃 จ่ายพนักงาน (Out)", "=SUM(L2:L)", ""],
-    ["🏠 รายได้เข้าร้าน", "=SUM(M2:M)", ""],
-    ["🧾 จำนวนรายการ (มียอด)", "=COUNTIF(K2:K,\"<>0\")", ""],
-    ["💸 ยอดที่ต้องโอนพนักงาน (แยกตามรอบ)", "", ""],
-    ["รอบ", "พนักงาน", "ยอดโอน"],
-    [
-        "=IFERROR(QUERY(A2:P,\"select B, G, sum(L) where L > 0 group by B, G order by B, G label sum(L) ''\",0),\"\")",
-        "",
-        "",
-    ],
+WITHDRAW_SHEET = "เบิกเงิน"
+WITHDRAW_HEADERS = [
+    "เลขที่",            # A  (W#12)
+    "วันที่",            # B
+    "เวลา",             # C
+    "รายการ",           # D
+    "💸 จำนวนเงิน",      # E
+    "ผู้เบิก",            # F
+    "ID ผู้เบิก",         # G (ซ่อน)
+    "หมายเหตุ",         # H
+    "แท็บเดือน",         # I  (ชื่อแท็บบัญชี ใช้หักในกล่องสรุป)
+    "รอบ",              # J
 ]
+
+PAYOUT_SHEET = "บัญชีพนักงาน"
+PAYOUT_HEADERS = ["พนักงาน", "ID พนักงาน", "ธนาคาร / ช่องทาง", "เลขบัญชี / พร้อมเพย์", "ชื่อบัญชี", "อัปเดตล่าสุด"]
+
+
+def summary_block(title: str) -> list[list[str]]:
+    """กล่องสรุปด้านขวา (คอลัมน์ Q:T) ของแท็บบัญชีเดือน title"""
+    payout = (
+        "=ARRAYFORMULA(IF(R10:R=\"\",,IFERROR(VLOOKUP(R10:R,{"
+        f"'{PAYOUT_SHEET}'!A2:A,'{PAYOUT_SHEET}'!C2:C&\" \"&'{PAYOUT_SHEET}'!D2:D&\" · \"&'{PAYOUT_SHEET}'!E2:E"
+        "},2,FALSE),\"⚠️ ยังไม่ได้ใส่บัญชี\")))"
+    )
+    return [
+        ["📊 สรุปเดือนนี้", "", "", ""],
+        ["💰 ยอดรวม (In)", "=SUM(K2:K)", "", ""],
+        ["💃 จ่ายพนักงาน (Out)", "=SUM(L2:L)", "", ""],
+        ["🏠 รายได้เข้าร้าน", "=SUM(M2:M)", "", ""],
+        ["💸 เบิกเงินร้าน", f"=SUMIF('{WITHDRAW_SHEET}'!I:I,\"{title}\",'{WITHDRAW_SHEET}'!E:E)", "", ""],
+        ["💵 คงเหลือร้าน", "=R4-R5", "", ""],
+        # ใช้ ">0" ไม่ใช่ "<>0" เพราะ "<>0" จะนับช่องว่างด้วย ทำให้จำนวนเกินจริง
+        ["🧾 จำนวนรายการ (มียอด)", "=COUNTIF(K2:K,\">0\")", "", ""],
+        ["💸 ยอดที่ต้องโอนพนักงาน (แยกตามรอบ)", "", "", ""],
+        ["รอบ", "พนักงาน", "ยอดโอน", "💳 บัญชีรับเงิน"],
+        [
+            "=IFERROR(QUERY(A2:P,\"select B, G, sum(L) where L > 0 group by B, G order by B, G label sum(L) ''\",0),\"\")",
+            "",
+            "",
+            payout,
+        ],
+    ]
+
 
 MONTH_PREFIX = "บัญชี_"
 LEGACY_PREFIX = "Cycle_"
@@ -188,7 +219,7 @@ def _filter(sheet_id: int, columns: int) -> dict:
 def cycle_style_requests(sheet_id: int) -> list[dict]:
     """คำสั่งจัดรูปแบบชีตรอบบิล"""
     K, L, M, N = 10, 11, 12, 13
-    Q, R, S = 16, 17, 18
+    Q, R, S, T = 16, 17, 18, 19
     reqs: list[dict] = [
         _freeze(sheet_id),
         _row_height(sheet_id, 0, 40),
@@ -207,28 +238,36 @@ def cycle_style_requests(sheet_id: int) -> list[dict]:
         _cell(sheet_id, 1, None, L, L + 1, _money(ORANGE_LIGHT)),
         _cell(sheet_id, 1, None, M, M + 1, _money(BLUE_LIGHT, bold=True)),
         _cell(sheet_id, 1, None, N, N + 2, {"horizontalAlignment": "CENTER"}),
-        # กล่องสรุป
-        {"unmergeCells": {"range": _range(sheet_id, 0, 1, Q, S + 1)}},
-        {"mergeCells": {"range": _range(sheet_id, 0, 1, Q, S + 1), "mergeType": "MERGE_ALL"}},
-        _cell(sheet_id, 0, 1, Q, S + 1, _header_fmt(GOLD, size=12)),
-        _cell(sheet_id, 1, 5, Q, Q + 1, {"backgroundColor": _rgb(GOLD_LIGHT), "textFormat": {"bold": True}}),
-        _cell(sheet_id, 1, 5, R, R + 1, {
+        # กล่องสรุป (ล้างรูปแบบเดิมก่อน เผื่อเป็นชีตที่สร้างจากเวอร์ชันเก่าซึ่งกล่องสั้นกว่านี้)
+        {"repeatCell": {
+            "range": _range(sheet_id, 0, None, Q, T + 1), "cell": {}, "fields": "userEnteredFormat",
+        }},
+        {"mergeCells": {"range": _range(sheet_id, 0, 1, Q, T + 1), "mergeType": "MERGE_ALL"}},
+        _cell(sheet_id, 0, 1, Q, T + 1, _header_fmt(GOLD, size=12)),
+        _cell(sheet_id, 1, 7, Q, Q + 1, {"backgroundColor": _rgb(GOLD_LIGHT), "textFormat": {"bold": True}}),
+        _cell(sheet_id, 1, 6, R, R + 1, {
             "numberFormat": {"type": "NUMBER", "pattern": MONEY},
             "textFormat": {"bold": True, "fontSize": 11},
             "horizontalAlignment": "RIGHT",
         }),
         _cell(sheet_id, 1, 2, R, R + 1, {"backgroundColor": _rgb(GREEN_LIGHT), "textFormat": {"bold": True, "fontSize": 11, "foregroundColor": _rgb(GREEN)}}),
         _cell(sheet_id, 2, 3, R, R + 1, {"backgroundColor": _rgb(ORANGE_LIGHT), "textFormat": {"bold": True, "fontSize": 11, "foregroundColor": _rgb(ORANGE)}}),
-        _cell(sheet_id, 3, 4, R, R + 1, {"backgroundColor": _rgb(BLUE_LIGHT), "textFormat": {"bold": True, "fontSize": 13, "foregroundColor": _rgb(BLUE)}}),
-        _cell(sheet_id, 4, 5, R, R + 1, {"numberFormat": {"type": "NUMBER", "pattern": "#,##0 \"บิล\""}}),
-        _box(sheet_id, 0, 5, Q, S + 1),
-        _cell(sheet_id, 6, 7, Q, S + 1, _header_fmt(NOIR_SOFT)),
-        {"unmergeCells": {"range": _range(sheet_id, 5, 6, Q, S + 1)}},
-        {"mergeCells": {"range": _range(sheet_id, 5, 6, Q, S + 1), "mergeType": "MERGE_ALL"}},
-        _cell(sheet_id, 5, 6, Q, S + 1, _header_fmt(ORANGE, size=11)),
-        _cell(sheet_id, 7, None, Q, Q + 1, {"horizontalAlignment": "CENTER"}),
-        _cell(sheet_id, 7, None, R, R + 1, {"textFormat": {"bold": True}}),
-        _cell(sheet_id, 7, None, S, S + 1, {**_money(ORANGE_LIGHT, bold=True)}),
+        _cell(sheet_id, 3, 4, R, R + 1, {"backgroundColor": _rgb(BLUE_LIGHT), "textFormat": {"bold": True, "fontSize": 11, "foregroundColor": _rgb(BLUE)}}),
+        _cell(sheet_id, 4, 5, R, R + 1, {"backgroundColor": _rgb(PINK_LIGHT), "textFormat": {"bold": True, "fontSize": 11, "foregroundColor": _rgb(PINK)}}),
+        _cell(sheet_id, 5, 6, R, R + 1, {"backgroundColor": _rgb(BLUE_LIGHT), "textFormat": {"bold": True, "fontSize": 13, "foregroundColor": _rgb(BLUE)}}),
+        _cell(sheet_id, 6, 7, R, R + 1, {
+            "numberFormat": {"type": "NUMBER", "pattern": "#,##0 \"รายการ\""},
+            "textFormat": {"bold": True, "fontSize": 11},
+            "horizontalAlignment": "RIGHT",
+        }),
+        _box(sheet_id, 0, 7, Q, T + 1),
+        {"mergeCells": {"range": _range(sheet_id, 7, 8, Q, T + 1), "mergeType": "MERGE_ALL"}},
+        _cell(sheet_id, 7, 8, Q, T + 1, _header_fmt(ORANGE, size=11)),
+        _cell(sheet_id, 8, 9, Q, T + 1, _header_fmt(NOIR_SOFT)),
+        _cell(sheet_id, 9, None, Q, Q + 1, {"horizontalAlignment": "CENTER"}),
+        _cell(sheet_id, 9, None, R, R + 1, {"textFormat": {"bold": True}}),
+        _cell(sheet_id, 9, None, S, S + 1, {**_money(ORANGE_LIGHT, bold=True)}),
+        _cell(sheet_id, 9, None, T, T + 1, {"wrapStrategy": "CLIP"}),
         # ไฮไลต์ทั้งแถว: ต่อเวลา = เหลือง · โดเนท = ชมพู · ขาย VIP = ทองอ่อน
         _row_rule(sheet_id, '=$N2="ต่อเวลา"', YELLOW_LIGHT, 0, 16),
         _row_rule(sheet_id, '=$N2="โดเนท"', PINK_LIGHT, 1, 16),
@@ -236,7 +275,7 @@ def cycle_style_requests(sheet_id: int) -> list[dict]:
         # ปุ่มตัวกรอง/เรียงลำดับบนหัวตาราง
         _filter(sheet_id, 16),
     ]
-    widths = {0: 70, 1: 110, 2: 90, 3: 95, 4: 150, 6: 150, 8: 230, 9: 130, K: 120, L: 140, M: 120, N: 80, 14: 110, 15: 220, Q: 130, R: 170, S: 140}
+    widths = {0: 70, 1: 110, 2: 90, 3: 95, 4: 150, 6: 150, 8: 230, 9: 130, K: 120, L: 140, M: 120, N: 80, 14: 110, 15: 220, Q: 170, R: 170, S: 140, T: 280}
     reqs += [_width(sheet_id, col, px) for col, px in widths.items()]
     reqs += [_hide(sheet_id, col) for col in (5, 7)]  # ID ลูกค้า, ID พนักงาน
     return reqs
@@ -261,6 +300,43 @@ def attendance_style_requests(sheet_id: int) -> list[dict]:
     widths = {0: 70, 1: 100, 2: 140, 3: 160, 4: 170, 6: 100, 7: 240}
     reqs += [_width(sheet_id, col, px) for col, px in widths.items()]
     reqs.append(_hide(sheet_id, 5))
+    return reqs
+
+
+def withdraw_style_requests(sheet_id: int) -> list[dict]:
+    reqs: list[dict] = [
+        _freeze(sheet_id),
+        _row_height(sheet_id, 0, 36),
+        _cell(sheet_id, 0, 1, 0, 10, _header_fmt(NOIR)),
+        _cell(sheet_id, 0, 1, 4, 5, _header_fmt(PINK)),
+        _cell(sheet_id, 1, None, 0, 3, {"horizontalAlignment": "CENTER"}),
+        _cell(sheet_id, 1, None, 3, 4, {"wrapStrategy": "WRAP"}),
+        _cell(sheet_id, 1, None, 4, 5, _money(PINK_LIGHT, bold=True)),
+        _cell(sheet_id, 1, None, 8, 10, {"horizontalAlignment": "CENTER"}),
+        _filter(sheet_id, 10),
+    ]
+    widths = {0: 70, 1: 100, 2: 70, 3: 240, 4: 120, 5: 150, 7: 240, 8: 130, 9: 110}
+    reqs += [_width(sheet_id, col, px) for col, px in widths.items()]
+    reqs.append(_hide(sheet_id, 6))
+    return reqs
+
+
+def payout_style_requests(sheet_id: int) -> list[dict]:
+    reqs: list[dict] = [
+        _freeze(sheet_id),
+        _row_height(sheet_id, 0, 36),
+        _cell(sheet_id, 0, 1, 0, 6, _header_fmt(NOIR)),
+        _cell(sheet_id, 1, None, 0, 1, {"textFormat": {"bold": True}}),
+        # เลขบัญชีเป็นข้อความเสมอ (กันเลข 0 นำหน้าหาย)
+        _cell(sheet_id, 1, None, 3, 4, {
+            "numberFormat": {"type": "TEXT"},
+            "backgroundColor": _rgb(ORANGE_LIGHT),
+            "textFormat": {"bold": True, "fontSize": 11},
+        }),
+    ]
+    widths = {0: 160, 2: 150, 3: 190, 4: 200, 5: 140}
+    reqs += [_width(sheet_id, col, px) for col, px in widths.items()]
+    reqs.append(_hide(sheet_id, 1))
     return reqs
 
 
@@ -307,6 +383,9 @@ class SheetsClient:
         ]
         creds = Credentials.from_service_account_file(str(creds_file), scopes=scopes)
         self._client = gspread.authorize(creds)
+        # ไม่ให้คำขอที่ค้างทำให้บอทหยุดรอ (gspread ค่าเริ่มต้นรอได้ไม่มีกำหนด) — เกินเวลา = ล้มแล้วลองใหม่ภายหลัง
+        if hasattr(self._client, "set_timeout"):
+            self._client.set_timeout(30)
         self._spreadsheet = self._client.open_by_key(self.cfg.get("google_sheets.spreadsheet_id"))
 
     # ------------------------------------------------------------- helpers
@@ -340,9 +419,20 @@ class SheetsClient:
         """เขียนหัวตาราง + จัดรูปแบบทั้งชีต (ข้อมูลเดิมไม่หาย)"""
         assert self._spreadsheet is not None
         if kind == "cycle":
+            # กล่องสรุปอ้างถึง 2 แท็บนี้ ต้องมีอยู่ก่อนเขียนสูตร ไม่งั้นสูตรขึ้น #REF!
+            self._withdraw_ws()
+            self._payout_ws()
+            # ยกเลิกการผสานเซลล์เดิมก่อนเขียน (กล่องเวอร์ชันเก่าผสานคนละแถวกัน)
+            self._spreadsheet.batch_update({"requests": [{"unmergeCells": {"range": _range(ws.id, 0, 10, 16, 20)}}]})
             ws.update(values=[HEADERS], range_name="A1")
-            ws.update(values=SUMMARY_BLOCK, range_name="Q1", value_input_option="USER_ENTERED")
+            ws.update(values=summary_block(ws.title), range_name="Q1", value_input_option="USER_ENTERED")
             requests = cycle_style_requests(ws.id)
+        elif kind == "withdraw":
+            ws.update(values=[WITHDRAW_HEADERS], range_name="A1")
+            requests = withdraw_style_requests(ws.id)
+        elif kind == "payout":
+            ws.update(values=[PAYOUT_HEADERS], range_name="A1")
+            requests = payout_style_requests(ws.id)
         else:
             ws.update(values=[ATTENDANCE_HEADERS], range_name="A1")
             requests = attendance_style_requests(ws.id)
@@ -367,6 +457,16 @@ class SheetsClient:
     def _attendance_ws(self):
         ws, _ = self._worksheet(ATTENDANCE_SHEET, rows=1000, cols=8)
         self._ensure_styled(ws, "attendance")
+        return ws
+
+    def _withdraw_ws(self):
+        ws, _ = self._worksheet(WITHDRAW_SHEET, rows=500, cols=len(WITHDRAW_HEADERS))
+        self._ensure_styled(ws, "withdraw")
+        return ws
+
+    def _payout_ws(self):
+        ws, _ = self._worksheet(PAYOUT_SHEET, rows=200, cols=len(PAYOUT_HEADERS))
+        self._ensure_styled(ws, "payout")
         return ws
 
     @staticmethod
@@ -413,6 +513,36 @@ class SheetsClient:
     async def ensure_month_sheet(self, title: str) -> bool:
         return await self._run(f"สร้างแท็บบัญชี ({title})", lambda: self._month_ws(title))
 
+    # ----------------------------------------------- เบิกเงิน / บัญชีพนักงาน
+    async def append_withdraw_row(self, row: list) -> bool:
+        """row ตาม WITHDRAW_HEADERS"""
+        return await self._run("บันทึกการเบิกเงินลง Google Sheets", lambda: self._upsert(self._withdraw_ws(), row, "J"))
+
+    async def delete_withdraw_row(self, key: str) -> int | None:
+        """ลบรายการเบิกตามเลขที่ — คืนจำนวนแถวที่ลบ หรือ None ถ้าลบไม่สำเร็จ/ยังไม่ได้เชื่อม Sheets"""
+        if not self.ready:
+            return None
+        async with self._lock:
+            try:
+                return await asyncio.to_thread(
+                    lambda: self._delete_key(self._withdraw_ws(), key, len(WITHDRAW_HEADERS))
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("ลบรายการเบิก %s ใน Google Sheets ไม่สำเร็จ", key)
+                return None
+
+    async def upsert_payout_row(self, row: list[str]) -> bool:
+        """เขียน/อัปเดตบัญชีรับเงินของพนักงาน 1 คน (row ตาม PAYOUT_HEADERS, คอลัมน์ B = ID)"""
+        return await self._run("บันทึกบัญชีพนักงานลง Google Sheets", self._upsert_payout_sync, row)
+
+    def _upsert_payout_sync(self, row: list[str]) -> None:
+        ws = self._payout_ws()
+        ids = ws.col_values(2)  # RAW: ID กับเลขบัญชีเก็บเป็นข้อความ ไม่ให้ Google ปัดเลขหรือตัด 0 นำหน้า
+        line = ids.index(row[1]) + 1 if row[1] in ids else len(ids) + 1
+        if line > ws.row_count:
+            ws.add_rows(100)
+        ws.update(values=[row], range_name=f"A{line}:F{line}", value_input_option="RAW")
+
     # ------------------------------------------------------ ลบแถวตามเลขที่
     async def delete_rows(self, key: str, prefer_title: str | None = None) -> int | None:
         """ลบแถวที่คอลัมน์ A = key ออกจากแท็บบัญชี (ใช้ตอนยกเลิกบิล)
@@ -435,24 +565,27 @@ class SheetsClient:
         sheets.sort(key=lambda ws: ws.title, reverse=True)       # ใหม่ก่อน
         sheets.sort(key=lambda ws: ws.title != prefer_title)     # แท็บที่ควรอยู่ขึ้นก่อนสุด
         for ws in sheets:
-            ids = ws.col_values(1)
-            lines = [i for i, value in enumerate(ids) if i > 0 and str(value).strip() == key]
-            if not lines:
-                continue
-            # ลบเฉพาะคอลัมน์ A:P แล้วเลื่อนขึ้น ไม่แตะกล่องสรุปด้านขวา · ลบจากล่างขึ้นบน
-            self._spreadsheet.batch_update({"requests": [
-                {"deleteRange": {
-                    "range": {"sheetId": ws.id, "startRowIndex": i, "endRowIndex": i + 1,
-                              "startColumnIndex": 0, "endColumnIndex": len(HEADERS)},
-                    "shiftDimension": "ROWS",
-                }}
-                for i in sorted(lines, reverse=True)
-            ]})
-            return len(lines)
+            removed = self._delete_key(ws, key, len(HEADERS))
+            if removed:
+                return removed
         return 0
 
+    def _delete_key(self, ws, key: str, width: int) -> int:
+        """ลบแถวที่คอลัมน์ A = key (เฉพาะ width คอลัมน์แรก แล้วเลื่อนขึ้น ไม่แตะกล่องสรุปด้านขวา)"""
+        assert self._spreadsheet is not None
+        lines = [i for i, value in enumerate(ws.col_values(1)) if i > 0 and str(value).strip() == key]
+        if lines:
+            self._spreadsheet.batch_update({"requests": [
+                {"deleteRange": {
+                    "range": _range(ws.id, i, i + 1, 0, width),
+                    "shiftDimension": "ROWS",
+                }}
+                for i in sorted(lines, reverse=True)  # ลบจากล่างขึ้นบน เลขแถวจะได้ไม่เลื่อน
+            ]})
+        return len(lines)
+
     async def restyle(self, title: str) -> list[str]:
-        """จัดรูปแบบแท็บบัญชีเดือนนี้ + Attendance ใหม่ทั้งหมด — ข้อมูลเดิมไม่หาย"""
+        """จัดรูปแบบแท็บบัญชีเดือนนี้ + Attendance + เบิกเงิน + บัญชีพนักงาน ใหม่ทั้งหมด — ข้อมูลเดิมไม่หาย"""
         if not self.ready:
             return []
         async with self._lock:
@@ -460,7 +593,12 @@ class SheetsClient:
 
     def _restyle_sync(self, title: str) -> list[str]:
         done = []
-        for name, kind, rows, cols in ((title, "cycle", 1000, 26), (ATTENDANCE_SHEET, "attendance", 1000, 8)):
+        for name, kind, rows, cols in (
+            (WITHDRAW_SHEET, "withdraw", 500, len(WITHDRAW_HEADERS)),
+            (PAYOUT_SHEET, "payout", 200, len(PAYOUT_HEADERS)),
+            (title, "cycle", 1000, 26),
+            (ATTENDANCE_SHEET, "attendance", 1000, 8),
+        ):
             ws, _ = self._worksheet(name, rows=rows, cols=cols)
             self._style(ws, kind)
             done.append(name)

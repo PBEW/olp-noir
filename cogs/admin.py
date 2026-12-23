@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core.cycle import cycle_title, next_cutoff_local
+from core.cycle import next_cutoff_local
 from core.sheets import month_title
 from core.embeds import COLOR_INFO, COLOR_OK
 from core.utils import fmt_datetime, is_admin
@@ -39,24 +39,24 @@ class AdminCog(commands.Cog):
             channel = self.bot.get_channel(cid) if cid else None
             return channel.mention if channel else f"⚠️ ยังไม่ได้ตั้งค่า (`channels.{key}`)"
 
-        embed = discord.Embed(title="🩺 สถานะระบบ OLP-Noir", color=COLOR_INFO)
-        embed.add_field(name="Latency", value=f"{self.bot.latency * 1000:.0f} ms", inline=True)
-        embed.add_field(name="เวลาปัจจุบัน", value=fmt_datetime(now_local, self.cfg.tz), inline=True)
-        embed.add_field(name="งานที่ยังไม่จบ", value=str(len(active)), inline=True)
-        embed.add_field(name="Ticket ที่เปิดอยู่", value=str(len(tickets)), inline=True)
-        embed.add_field(name="ห้องแอดมิน", value=channel_line("admin"), inline=False)
-        embed.add_field(name="ห้องรีวิว", value=channel_line("review"), inline=False)
+        embed = discord.Embed(title=f"🩺 สถานะระบบ {self.cfg.shop_name}", color=COLOR_INFO)
+        embed.add_field(name="📶 Latency", value=f"{self.bot.latency * 1000:.0f} ms", inline=True)
+        embed.add_field(name="🕒 เวลาปัจจุบัน", value=fmt_datetime(now_local, self.cfg.tz), inline=True)
+        embed.add_field(name="🧾 งานที่ยังไม่จบ", value=str(len(active)), inline=True)
+        embed.add_field(name="💬 Ticket ที่เปิดอยู่", value=str(len(tickets)), inline=True)
+        embed.add_field(name="🛠️ ห้องแอดมิน", value=channel_line("admin"), inline=False)
+        embed.add_field(name="💖 ห้องรีวิว", value=channel_line("review"), inline=False)
         embed.add_field(
-            name="Google Sheets",
+            name="📊 Google Sheets",
             value=(
-                f"✅ เชื่อมต่อแล้ว · ชีตรอบปัจจุบัน `{await self.db.get_meta('current_cycle') or cycle_title(self.cfg)}`"
+                f"✅ เชื่อมต่อแล้ว · แท็บเดือนนี้ `{month_title(now_local)}`"
                 if self.bot.sheets.ready
                 else ("⚠️ เปิดใช้งานแต่เชื่อมต่อไม่สำเร็จ" if self.bot.sheets.enabled else "ปิดใช้งาน")
             ),
             inline=False,
         )
         embed.add_field(
-            name="ตัดรอบครั้งถัดไป",
+            name="⏭️ ตัดรอบครั้งถัดไป",
             value=fmt_datetime(next_cutoff_local(now_local, self.cfg), self.cfg.tz),
             inline=False,
         )
@@ -66,7 +66,7 @@ class AdminCog(commands.Cog):
             for t in self.cfg.vip_tiers
         ]
         embed.add_field(
-            name="ระดับ VIP", value="\n".join(tier_lines) or "⚠️ ยังไม่ได้ตั้งค่า", inline=False
+            name="💎 ระดับ VIP", value="\n".join(tier_lines) or "⚠️ ยังไม่ได้ตั้งค่า", inline=False
         )
         return embed
 
@@ -75,7 +75,11 @@ class AdminCog(commands.Cog):
         if not self._guard(interaction):
             await interaction.response.send_message("เฉพาะแอดมินเท่านั้นค่ะ", ephemeral=True)
             return
-        self.cfg.reload()
+        try:
+            self.cfg.reload()
+        except ValueError as exc:  # JSON ผิดรูปแบบ
+            await interaction.response.send_message(f"❌ อ่าน config.json ไม่ได้: {exc}", ephemeral=True)
+            return
         await interaction.response.send_message(
             embed=discord.Embed(description="โหลด config ใหม่เรียบร้อยค่ะ", color=COLOR_OK),
             ephemeral=True,
@@ -91,7 +95,7 @@ class AdminCog(commands.Cog):
         lines = [f"✅ `{t}`" for t in done]
         lines.append(f"🔁 ลงชีตย้อนหลัง: {synced['jobs']} บิล · {synced['donations']} โดเนท · {synced['vip']} VIP")
         if synced["failed"]:
-            lines.append(f"⚠️ ลงไม่สำเร็จ {synced['failed']} รายการ — ดู Console / logs")
+            lines.append(f"⚠️ ลงไม่สำเร็จ {synced['failed']} รายการ (ดู Console / logs)")
         return discord.Embed(
             title="🎨 จัดรูปแบบ & ซิงก์ Google Sheets แล้ว",
             description="\n".join(lines) + (f"\n\n[เปิดชีต]({url})" if url else ""),

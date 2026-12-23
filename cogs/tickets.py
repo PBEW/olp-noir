@@ -7,8 +7,8 @@ import re
 import discord
 from discord.ext import commands
 
-from core.embeds import COLOR_DANGER, COLOR_INFO, COLOR_OK, COLOR_WARN
-from core.utils import NOT_RECEPTION, display_name, is_reception, now_utc, send_dm, to_iso
+from core.embeds import COLOR_DANGER, COLOR_INFO, COLOR_OK, COLOR_WARN, dm_embed, rows_text
+from core.utils import BUSY_TEXT, NOT_RECEPTION, busy, display_name, is_reception, now_utc, send_dm, to_iso
 
 log = logging.getLogger("olp.tickets")
 
@@ -58,8 +58,9 @@ class TicketCloseButton(
 
     async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
         cog: TicketsCog = interaction.client.get_cog("TicketsCog")  # type: ignore[assignment]
+        await interaction.response.defer(ephemeral=True)  # ปิดตั๋วต้องส่ง DM หลายที่ อาจเกิน 3 วินาที
         await cog.close_ticket(self.ticket_id, reason=f"ปิดโดย {interaction.user.display_name}")
-        await interaction.response.send_message("ปิดแชทแล้วค่ะ", ephemeral=True)
+        await interaction.followup.send("ปิดแชทแล้วค่ะ", ephemeral=True)
 
 
 def ticket_admin_view(ticket_id: int) -> discord.ui.View:
@@ -83,6 +84,13 @@ class TicketsCog(commands.Cog):
 
     # ------------------------------------------------------------- เปิดตั๋ว
     async def open_ticket(self, interaction: discord.Interaction) -> None:
+        with busy(f"ticket:{interaction.user.id}") as ok:  # กดซ้ำเร็วๆ = ตั๋วเดียว
+            if not ok:
+                await interaction.response.send_message(BUSY_TEXT, ephemeral=True)
+                return
+            await self._open_ticket(interaction)
+
+    async def _open_ticket(self, interaction: discord.Interaction) -> None:
         existing = await self.db.open_ticket_for_customer(interaction.user.id)
         if existing is not None:
             await interaction.response.send_message(
@@ -91,6 +99,7 @@ class TicketsCog(commands.Cog):
             )
             return
 
+        await interaction.response.defer(ephemeral=True, thinking=True)  # ส่ง DM + แจ้งห้องแอดมิน อาจเกิน 3 วินาที
         now = to_iso(now_utc())
         ticket_id = await self.db.create_ticket(
             guild_id=interaction.guild_id or self.cfg.guild_id,
@@ -103,19 +112,16 @@ class TicketsCog(commands.Cog):
         dm = await send_dm(
             self.bot,
             interaction.user.id,
-            embed=discord.Embed(
-                title="💬 เปิดรายการสอบถามแล้ว",
-                description=(
-                    f"หมายเลข `T#{ticket_id}`\n"
-                    "กำลังแจ้งเจ้าหน้าที่ให้รับเรื่องค่ะ เมื่อเจ้าหน้าที่กดรับเรื่องแล้ว "
-                    "คุณสามารถพิมพ์ข้อความใน DM นี้เพื่อคุยกับเจ้าหน้าที่ได้ทันที"
-                ),
+            embed=dm_embed(
+                "💬 เปิดรายการสอบถามแล้ว",
+                [("🎫", "หมายเลข", f"`T#{ticket_id}`"), ("⏳", "สถานะ", "กำลังแจ้งเจ้าหน้าที่ให้รับเรื่อง")],
+                note="พอเจ้าหน้าที่รับเรื่องแล้ว พิมพ์ใน DM นี้เพื่อคุยได้ทันทีค่ะ",
                 color=COLOR_INFO,
             ),
         )
         if dm is None:
             await self.db.update_ticket(ticket_id, status="CLOSED", closed_at=now)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "บอทส่ง DM หาคุณไม่ได้ค่ะ ลองเปิดรับ DM จากสมาชิกในเซิร์ฟเวอร์ก่อนนะคะ",
                 ephemeral=True,
             )
@@ -123,11 +129,11 @@ class TicketsCog(commands.Cog):
 
         embed = discord.Embed(
             title="💬 มีรายการสอบถามใหม่",
-            description=(
-                f"หมายเลข `T#{ticket_id}`\n"
-                f"ลูกค้า: {interaction.user.mention} (`{interaction.user}`)\n\n"
-                "กด **รับเรื่อง (Chat)** เพื่อเปิดสะพานแชท DM กับลูกค้า"
-            ),
+            description=rows_text([
+                ("🎫", "หมายเลข", f"`T#{ticket_id}`"),
+                ("👤", "ลูกค้า", f"{interaction.user.mention} (`{interaction.user}`)"),
+            ])
+            + "\n\n> กด **รับเรื่อง (Chat)** เพื่อเปิดสะพานแชท DM กับลูกค้า",
             color=COLOR_WARN,
         )
         payments = self.bot.get_cog("PaymentsCog")
@@ -135,7 +141,7 @@ class TicketsCog(commands.Cog):
         if msg is not None:
             await self.db.update_ticket(ticket_id, admin_msg_id=msg.id)
 
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "เปิดแชทแล้วค่ะ ไปคุยต่อใน DM ของบอทได้เลย", ephemeral=True
         )
 
@@ -155,34 +161,33 @@ class TicketsCog(commands.Cog):
             )
             return
 
-        busy = await self.db.active_ticket_for_admin(interaction.user.id)
-        if busy is not None:
+        current = await self.db.active_ticket_for_admin(interaction.user.id)
+        if current is not None:
             await interaction.response.send_message(
-                f"คุณกำลังคุยกับลูกค้าในรายการ `T#{busy['id']}` อยู่ ปิดอันนั้นก่อนนะคะ",
+                f"คุณกำลังคุยกับลูกค้าในรายการ `T#{current['id']}` อยู่ ปิดอันนั้นก่อนนะคะ",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer()
         now = to_iso(now_utc())
-        await self.db.update_ticket(
-            ticket_id,
-            status="ACTIVE",
-            admin_id=interaction.user.id,
-            accepted_at=now,
-            last_activity=now,
-        )
+        # ใครกดรับก่อนได้ก่อน (กดซ้ำ/กดพร้อมกัน = รับครั้งเดียว)
+        if not await self.db.claim(
+            "tickets", ticket_id, ["OPEN"],
+            status="ACTIVE", admin_id=interaction.user.id, accepted_at=now, last_activity=now,
+        ):
+            await interaction.response.send_message("รายการนี้ถูกรับเรื่องหรือปิดไปแล้วค่ะ", ephemeral=True)
+            return
+        await interaction.response.defer()
 
         timeout = self.cfg.ticket_timeout_minutes
         await send_dm(
             self.bot,
             ticket["customer_id"],
-            embed=discord.Embed(
-                title="✅ เจ้าหน้าที่รับเรื่องแล้ว",
-                description=(
-                    "พิมพ์มาในนี้ได้เลย เจ้าหน้าที่จะเห็นข้อความทันทีค่ะ\n"
-                    f"*ถ้าเงียบไปเกิน {timeout} นาที บอทจะปิดแชทนี้ให้นะคะ*"
-                ),
+            embed=dm_embed(
+                "✅ เจ้าหน้าที่รับเรื่องแล้ว",
+                [("🎫", "หมายเลข", f"`T#{ticket_id}`")],
+                lead="พิมพ์มาในนี้ได้เลย เจ้าหน้าที่จะเห็นข้อความทันทีค่ะ 💬",
+                note=f"ถ้าเงียบไปเกิน {timeout} นาที บอทจะปิดแชทนี้ให้นะคะ",
                 color=COLOR_OK,
             ),
             view=ticket_close_view(ticket_id),
@@ -190,21 +195,19 @@ class TicketsCog(commands.Cog):
         await send_dm(
             self.bot,
             interaction.user.id,
-            embed=discord.Embed(
-                title=f"💬 เชื่อมต่อกับลูกค้าแล้ว · T#{ticket_id}",
-                description=(
-                    f"ลูกค้า: <@{ticket['customer_id']}>\n"
-                    "พิมพ์ในนี้ ลูกค้าจะเห็นข้อความทันที"
-                ),
+            embed=dm_embed(
+                "💬 เชื่อมต่อกับลูกค้าแล้ว",
+                [("🎫", "หมายเลข", f"`T#{ticket_id}`"), ("👤", "ลูกค้า", f"<@{ticket['customer_id']}>")],
+                note="พิมพ์ในนี้ ลูกค้าจะเห็นข้อความทันที",
                 color=COLOR_OK,
             ),
             view=ticket_close_view(ticket_id),
         )
 
-        if interaction.message is not None:
+        if interaction.message is not None and interaction.message.embeds:
             embed = interaction.message.embeds[0]
             embed.color = COLOR_OK
-            embed.add_field(name="ผู้รับเรื่อง", value=interaction.user.mention, inline=False)
+            embed.add_field(name="🎧 ผู้รับเรื่อง", value=interaction.user.mention, inline=False)
             await interaction.message.edit(embed=embed, view=ticket_close_view(ticket_id))
 
     # ------------------------------------------------------------ สะพานแชท
@@ -249,13 +252,14 @@ class TicketsCog(commands.Cog):
         if ticket is None or ticket["status"] == "CLOSED":
             return
 
-        await self.db.update_ticket(ticket_id, status="CLOSED", closed_at=to_iso(now_utc()))
-        embed = discord.Embed(
-            title="🔒 ปิดรายการสอบถามแล้ว",
-            description=(
-                f"หมายเลข `T#{ticket_id}`\n{reason}\n\n"
-                "หากต้องการสอบถามเพิ่มเติม กดปุ่ม 💬 สอบถามเจ้าหน้าที่ ที่หน้าแผงบริการได้ใหม่ค่ะ"
-            ),
+        if not await self.db.claim(
+            "tickets", ticket_id, ["OPEN", "ACTIVE"], status="CLOSED", closed_at=to_iso(now_utc())
+        ):
+            return  # มีคนปิดไปก่อนแล้ว ไม่ส่งแจ้งเตือนซ้ำ
+        embed = dm_embed(
+            "🔒 ปิดรายการสอบถามแล้ว",
+            [("🎫", "หมายเลข", f"`T#{ticket_id}`"), ("📝", "เหตุผล", reason)],
+            note="ถามเพิ่มได้ใหม่ที่ปุ่ม 💬 สอบถามเจ้าหน้าที่ ในแผงบริการค่ะ",
             color=COLOR_DANGER,
         )
         await send_dm(self.bot, ticket["customer_id"], embed=embed)
@@ -265,7 +269,7 @@ class TicketsCog(commands.Cog):
         guild = self.bot.get_guild(ticket["guild_id"])
         name = await display_name(self.bot, guild, ticket["customer_id"])
         payments = self.bot.get_cog("PaymentsCog")
-        await payments.notify_admin_text(f"🔒 ปิดรายการสอบถาม `T#{ticket_id}` ({name}) — {reason}", topic="ticket")
+        await payments.notify_admin_text(f"🔒 ปิดรายการสอบถาม `T#{ticket_id}` ({name}) · {reason}", topic="ticket")
 
 
 async def setup(bot: commands.Bot) -> None:

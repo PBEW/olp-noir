@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,6 +11,16 @@ from zoneinfo import ZoneInfo
 
 class ConfigError(RuntimeError):
     pass
+
+
+def _ids(raw: Any) -> list[int]:
+    """ID เดียว หรือ list ของ ID → list ตัวเลข (ค่าที่ยังไม่กรอก เช่น "XXXXXXXXX" หรือ 0 ถือว่าไม่ได้ตั้ง)"""
+    values = raw if isinstance(raw, list) else [raw]
+    return [int(v) for v in values if str(v or 0).strip().isdigit() and int(v)]
+
+
+# ข้อมูลประจำบริการที่เพิ่มมาทีหลัง — config.json เดิมที่ยังไม่มี จะดึงจาก config.example.json (บริการ key เดียวกัน)
+SERVICE_META = ("category", "adult_only", "group_consent", "description", "per_unit", "unit_label")
 
 
 class Config:
@@ -27,6 +38,21 @@ class Config:
     def reload(self) -> None:
         with self.path.open(encoding="utf-8") as fp:
             self.data: dict[str, Any] = json.load(fp)
+        self._fill_service_meta()
+
+    def _fill_service_meta(self) -> None:
+        """เติมประเภทงาน/18+/คำอธิบายให้บริการใน config.json เดิม (เฉพาะช่องที่ไม่มี ไม่ทับค่าที่ร้านตั้งเอง)"""
+        example = self.path.with_name("config.example.json")
+        if not example.exists() or example == self.path:
+            return
+        try:
+            known = {s["key"]: s for s in json.loads(example.read_text(encoding="utf-8")).get("services", [])}
+        except (ValueError, KeyError):
+            return
+        for svc in self.data.get("services", []) or []:
+            for name in SERVICE_META:
+                if name not in svc and name in known.get(svc.get("key"), {}):
+                    svc[name] = known[svc["key"]][name]
 
     def save(self) -> None:
         # เขียนไฟล์ชั่วคราวก่อนแล้วค่อยแทนที่ — กันไฟล์เสียถ้าบอทดับกลางการบันทึก
@@ -58,14 +84,12 @@ class Config:
 
     @property
     def admin_role_id(self) -> int:
-        return int(self.get("roles.admin", 0) or 0)
+        return next(iter(_ids(self.get("roles.admin", 0))), 0)
 
     @property
     def staff_role_ids(self) -> list[int]:
         """roles.staff ใส่ได้ทั้งตัวเลขเดียว หรือ list หลาย Role (เช่น แยกกลุ่มโฮสต์)"""
-        raw = self.get("roles.staff", 0) or 0
-        values = raw if isinstance(raw, list) else [raw]
-        return [int(v) for v in values if int(v or 0)]
+        return _ids(self.get("roles.staff", 0))
 
     @property
     def staff_role_id(self) -> int:
@@ -75,9 +99,16 @@ class Config:
     @property
     def reception_role_ids(self) -> list[int]:
         """roles.reception = Role รีเซปชั่น ใช้แผงรีเซปชั่น / ตรวจสลิป / รับเรื่องลูกค้า ได้โดยไม่ต้องเป็นแอดมิน"""
-        raw = self.get("roles.reception", 0) or 0
-        values = raw if isinstance(raw, list) else [raw]
-        return [int(v) for v in values if str(v).strip().isdigit() and int(v)]
+        return _ids(self.get("roles.reception", 0))
+
+    @property
+    def adult_role_ids(self) -> list[int]:
+        """roles.adult_verified = Role ยืนยันอายุ 18+ ที่ลูกค้าต้องมีก่อนเปิดบิลบริการ adult_only (ไม่ตั้ง = ไม่ตรวจ)"""
+        return _ids(self.get("roles.adult_verified", 0))
+
+    @property
+    def shop_name(self) -> str:
+        return str(self.get("shop_name", "OLP-Noir"))
 
     @property
     def vip_commission_percent(self) -> float:
@@ -89,8 +120,23 @@ class Config:
         return int(self.get("bill_timeout.slip_review_minutes", 10))
 
     @property
+    def staff_accept_minutes(self) -> int:
+        """พนักงานยังไม่กดรับงานเกินกี่นาที → เตือนพนักงาน + รีเซปชั่น (0 = ปิด)"""
+        return int(self.get("bill_timeout.staff_accept_minutes", 15))
+
+    @property
+    def payment_remind_minutes(self) -> int:
+        """ลูกค้ายังไม่จ่ายเกินกี่นาที → DM เตือน (0 = ปิด)"""
+        return int(self.get("bill_timeout.payment_remind_minutes", 15))
+
+    @property
+    def payment_cancel_minutes(self) -> int:
+        """ลูกค้ายังไม่จ่ายเกินกี่นาที → ยกเลิกบิลให้อัตโนมัติ (0 = ปิด)"""
+        return int(self.get("bill_timeout.payment_cancel_minutes", 45))
+
+    @property
     def on_duty_role_id(self) -> int:
-        return int(self.get("roles.on_duty", 0) or 0)
+        return next(iter(_ids(self.get("roles.on_duty", 0))), 0)
 
     # ------------------------------------------------------------ attendance
     @property
@@ -100,14 +146,6 @@ class Config:
     @property
     def attendance_cutoff_minute(self) -> int:
         return int(self.get("attendance.cutoff_minute", 0))
-
-    @property
-    def attendance_warn_hours(self) -> float:
-        return float(self.get("attendance.warn_hours", 12))
-
-    @property
-    def attendance_auto_close_hours(self) -> float:
-        return float(self.get("attendance.auto_close_hours", 16))
 
     # -------------------------------------------------------------- services
     @property
@@ -128,7 +166,10 @@ class Config:
         return svc["name"] if svc else key
 
     def service_names(self, keys: list[str]) -> str:
-        return ", ".join(self.service_name(k) for k in keys) or "-"
+        """ชื่อบริการคั่นด้วยจุลภาค — key ที่ซ้ำกัน (บริการคิดต่อหน่วย) แสดงเป็น "ชื่อ ×N" """
+        return ", ".join(
+            self.service_name(k) + (f" ×{n}" if n > 1 else "") for k, n in Counter(keys).items()
+        ) or "-"
 
     def service_pricing_entry(self, service: dict, tier_key: str | None) -> float | dict:
         """ค่า pricing ดิบของบริการตามระดับ VIP (ตัวเลข = ราคาคงที่, dict = มีเงื่อนไขโควต้า)"""
@@ -140,6 +181,11 @@ class Config:
     def rooms(self) -> list[dict]:
         return list(self.get("rooms", []) or [])
 
+    def rooms_for_services(self, keys: list[str]) -> list[dict]:
+        """ห้องที่ใช้ได้กับบริการที่เลือก (ห้องที่ไม่ได้ระบุ services ใช้ได้ทุกบริการ)"""
+        need = {k for k in keys if (self.service(k) or {}).get("require_room")}
+        return [r for r in self.rooms if not r.get("services") or need <= set(r["services"])]
+
     def room_name(self, key: str | None) -> str:
         if not key:
             return "-"
@@ -150,7 +196,8 @@ class Config:
     @property
     def vip_tiers(self) -> list[dict]:
         """เรียงจากระดับต่ำไปสูงตาม rank เสมอ"""
-        return sorted(self.get("vip_tiers", []) or [], key=lambda t: t.get("rank", 0))
+        tiers = [{**t, "role_id": next(iter(_ids(t.get("role_id"))), 0)} for t in self.get("vip_tiers", []) or []]
+        return sorted(tiers, key=lambda t: t.get("rank", 0))
 
     def vip_tier(self, key: str | None) -> dict | None:
         if not key:

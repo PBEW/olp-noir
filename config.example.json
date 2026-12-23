@@ -1,7 +1,8 @@
 {
+  "shop_name": "OLP-Noir",
   "guild_id": 0,
   "timezone": "Asia/Bangkok",
-  "_comment_channels": "admin = ห้องหลัก | ticket = ลูกค้าทัก DM / รับเรื่อง | slip = สลิปรอยืนยัน, สลิปค้าง, ส่ง DM ยอดไม่สำเร็จ | attendance = พนักงานเข้างาน | log = ประวัติแก้ตั้งค่า — ห้องที่ไม่ตั้ง (0) จะส่งเข้าห้อง admin แทน · ตั้งผ่าน /panel_admin → ⚙️ ตั้งค่าร้าน → 🧭 ระบบบอท ได้",
+  "_comment_channels": "admin = ห้องหลัก | ticket = ลูกค้าทัก DM / รับเรื่อง | slip = สลิปรอยืนยัน, สลิปค้าง, ส่ง DM ยอดไม่สำเร็จ | attendance = พนักงานเข้างาน | log = ประวัติแก้ตั้งค่า, เบิกเงิน — ห้องที่ไม่ตั้ง (0) จะส่งเข้าห้อง admin แทน · ตั้งผ่าน /panel_admin → ⚙️ ตั้งค่าร้าน → 🧭 ระบบบอท ได้",
   "channels": {
     "admin": 0,
     "ticket": 0,
@@ -15,9 +16,10 @@
     "admin": 0,
     "reception": 0,
     "staff": 0,
-    "on_duty": 0
+    "on_duty": 0,
+    "adult_verified": 0
   },
-  "_comment_staff": "roles.staff ใส่ได้หลาย Role เป็น list เช่น [111, 222] — ใช้กับเมนูพนักงาน/เข้างาน และรายชื่อพนักงานตอนเปิดบิล (แสดงได้สูงสุด 25 คน ถ้าเกินจะเปลี่ยนเป็นช่องค้นหา)",
+  "_comment_staff": "roles.staff ใส่ได้หลาย Role เป็น list เช่น [111, 222] — ใช้กับเมนูพนักงาน/เข้างาน และรายชื่อพนักงานตอนเปิดบิล (เกิน 25 คนมีปุ่ม ◀️ ▶️ เปลี่ยนหน้า)",
   "_comment_donate": "โดเนท: channels.donate = ห้องประกาศขอบคุณ (0 = ไม่ประกาศ), staff_percent = % ที่โฮสต์ได้เมื่อโดเนทให้โฮสต์โดยตรง (ที่เหลือเข้าร้าน)",
   "donate": {
     "min_amount": 20,
@@ -26,7 +28,30 @@
   "_comment_attendance": "ระบบเข้างาน: พนักงานกดเข้างานทำงานวันนี้อย่างเดียว บอทตัดออกงานทุกคนอัตโนมัติทุกวันตามเวลา cutoff_hour:cutoff_minute (เวลาไทย) แล้วส่งสรุปรายชื่อคนเข้างานเข้าห้องแอดมิน",
   "attendance": {
     "cutoff_hour": 1,
-    "cutoff_minute": 0
+    "cutoff_minute": 0,
+    "accept_options": [
+      {
+        "key": "vip_room",
+        "label": "ERP",
+        "emoji": "🔥"
+      },
+      {
+        "key": "normal_room",
+        "label": "ห้อง Private / VVIP",
+        "emoji": "🚪"
+      },
+      {
+        "key": "chill",
+        "label": "เดท · คุย · ถ่ายรูป · ดูดวง",
+        "emoji": "☕"
+      },
+      {
+        "key": "group_vip",
+        "label": "รับลูกค้าหลายคนในห้อง ERP",
+        "emoji": "👥",
+        "default": false
+      }
+    ]
   },
   "payment": {
     "account_name": "ร้าน OLP-Noir",
@@ -130,7 +155,9 @@
       "extra_staff_percent": 100,
       "max_customers": 2,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "normal_room",
+      "description": "ห้องส่วนตัวกับโฮสต์"
     },
     {
       "key": "room_vvip",
@@ -160,7 +187,9 @@
       "extra_staff_percent": 100,
       "max_customers": 2,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "normal_room",
+      "description": "ห้องส่วนตัวแบบ VVIP กับโฮสต์"
     },
     {
       "key": "room_erp",
@@ -181,7 +210,11 @@
       "extra_staff_percent": 100,
       "max_customers": 2,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "vip_room",
+      "adult_only": true,
+      "group_consent": true,
+      "description": "ห้องส่วนตัวพร้อม ERP"
     },
     {
       "key": "erp",
@@ -202,7 +235,10 @@
       "extra_staff_percent": 100,
       "max_customers": 1,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "vip_room",
+      "adult_only": true,
+      "description": "ERP กับโฮสต์"
     },
     {
       "key": "consult",
@@ -226,7 +262,9 @@
       "extra_staff_percent": 100,
       "max_customers": 1,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "chill",
+      "description": "พูดคุยและให้คำปรึกษาแบบส่วนตัว"
     },
     {
       "key": "photo",
@@ -255,7 +293,9 @@
       "extra_staff_percent": 100,
       "max_customers": 1,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "chill",
+      "description": "ถ่ายภาพคู่กับโฮสต์"
     },
     {
       "key": "short_date",
@@ -285,7 +325,9 @@
       "extra_staff_percent": 100,
       "max_customers": 1,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "chill",
+      "description": "ออกเดทสั้น ๆ กับโฮสต์"
     },
     {
       "key": "extend_host",
@@ -321,7 +363,11 @@
       "extra_staff_percent": 100,
       "max_customers": 1,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "chill",
+      "description": "เลี้ยงเครื่องดื่มโฮสต์",
+      "per_unit": true,
+      "unit_label": "ช็อต"
     },
     {
       "key": "tarot",
@@ -342,7 +388,9 @@
       "extra_staff_percent": 100,
       "max_customers": 2,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "chill",
+      "description": "ดูดวงด้วยไพ่ทาโรต์"
     },
     {
       "key": "special_event",
@@ -363,7 +411,9 @@
       "extra_staff_percent": 100,
       "max_customers": 1,
       "extra_customer_price": 0,
-      "extra_customer_percent": 100
+      "extra_customer_percent": 100,
+      "category": "chill",
+      "description": "กิจกรรมพิเศษตามที่ร้านประกาศ"
     }
   ],
   "rooms": [
@@ -422,6 +472,9 @@
     "credentials_file": "credentials.json"
   },
   "bill_timeout": {
+    "staff_accept_minutes": 15,
+    "payment_remind_minutes": 15,
+    "payment_cancel_minutes": 45,
     "slip_review_minutes": 10
   },
   "notify": {
@@ -440,5 +493,9 @@
     "weekday": 5,
     "hour": 8,
     "minute": 0
-  }
+  },
+  "_comment_adult": "roles.adult_verified = Role ยืนยันอายุ 18+ ที่ลูกค้าต้องมีก่อนเปิดบิลบริการ adult_only (0 = ไม่ตรวจ)",
+  "_comment_accept": "attendance.accept_options = งานที่พนักงานเลือกรับตอนกดเข้างาน · key ต้องตรงกับ category ของบริการ · group_vip ใช้กับบริการที่ group_consent = true",
+  "_comment_bill_timeout": "เตือนพนักงานที่ยังไม่กดรับงาน / เตือนลูกค้าที่ยังไม่จ่าย / ยกเลิกบิลที่ไม่จ่าย / แจ้งสลิปค้างตรวจ (นาที · 0 = ปิด)",
+  "_comment_rooms": "ห้องใส่ \"services\": [key บริการ] ได้ ถ้าห้องนั้นใช้ได้เฉพาะบางบริการ (ไม่ใส่ = ใช้ได้ทุกบริการ)"
 }

@@ -1,4 +1,4 @@
-"""เมนูพนักงาน: แผงปุ่มค้างในห้อง รวมเข้างาน ชั่วโมง รายได้ และงานของฉันไว้ที่เดียว"""
+"""เมนูพนักงาน: แผงปุ่มค้างในห้อง รวมเข้างาน ชั่วโมง รายได้ งานของฉัน และบัญชีรับเงินไว้ที่เดียว"""
 from __future__ import annotations
 
 import datetime as dt
@@ -7,13 +7,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core.cycle import cycle_start_local
+from core.cycle import period_start
+from core.embeds import COLOR_MAIN, COLOR_OK, STATUS_LABEL, panel_embed, rows_text
 from core.pricing import job_shares
-from core.embeds import COLOR_MAIN, COLOR_OK, STATUS_LABEL, panel_embed
 from core.utils import discord_ts, fmt_datetime, from_iso, is_admin, money, now_utc, purge_old_panels, to_iso
 
 
 class StaffPanel(discord.ui.View):
+    """แผงพนักงาน 3 แถว: ลงเวลา & ทีม / ข้อมูลของฉัน / ตั้งค่าของฉัน (custom_id เดิม แผงเก่ายังกดได้)"""
+
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
@@ -21,15 +23,21 @@ class StaffPanel(discord.ui.View):
     def _attendance(interaction: discord.Interaction):
         return interaction.client.get_cog("AttendanceCog")
 
-    # แถว 1: ลงเวลา (ตรวจสิทธิ์พนักงานในแต่ละฟังก์ชันอยู่แล้ว)
-    @discord.ui.button(label="เข้างานทำงานวันนี้", emoji="🟢", style=discord.ButtonStyle.success, custom_id="olp:staff:in", row=0)
+    # แถว 1: ลงเวลา & ทีม (ตรวจสิทธิ์พนักงานในแต่ละฟังก์ชันอยู่แล้ว)
+    @discord.ui.button(label="เข้างาน", emoji="🟢", style=discord.ButtonStyle.success, custom_id="olp:staff:in", row=0)
     async def clock_in(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._attendance(interaction).clock_in(interaction)
-
 
     @discord.ui.button(label="ยกเลิกเข้างาน", emoji="↩️", style=discord.ButtonStyle.secondary, custom_id="olp:staff:cancel", row=0)
     async def cancel_in(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._attendance(interaction).cancel_clock_in(interaction)
+
+    @discord.ui.button(label="มาทำงานวันนี้", emoji="👥", style=discord.ButtonStyle.secondary, custom_id="olp:staff:on_duty", row=0)
+    async def on_duty(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        cog = self._attendance(interaction)
+        if await cog._deny_if_not_staff(interaction):
+            return
+        await interaction.response.send_message(embed=await cog.today_embed(), ephemeral=True)
 
     # แถว 2: ข้อมูลของฉัน
     @discord.ui.button(label="ชั่วโมงของฉัน", emoji="🕒", style=discord.ButtonStyle.primary, custom_id="olp:staff:hours", row=1)
@@ -46,13 +54,41 @@ class StaffPanel(discord.ui.View):
         cog: StaffPanelCog = interaction.client.get_cog("StaffPanelCog")  # type: ignore[assignment]
         await cog.send_my_jobs(interaction)
 
-    # แถว 3: ทีม
-    @discord.ui.button(label="คนมาทำงานวันนี้", emoji="👥", style=discord.ButtonStyle.secondary, custom_id="olp:staff:on_duty", row=2)
-    async def on_duty(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        cog = self._attendance(interaction)
-        if await cog._deny_if_not_staff(interaction):
-            return
-        await interaction.response.send_message(embed=await cog.on_duty_embed(), ephemeral=True)
+    # แถว 3: ตั้งค่าของฉัน
+    @discord.ui.button(label="บัญชีรับเงิน", emoji="💳", style=discord.ButtonStyle.secondary, custom_id="olp:staff:payout", row=2)
+    async def payout(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        cog: StaffPanelCog = interaction.client.get_cog("StaffPanelCog")  # type: ignore[assignment]
+        await cog.open_payout(interaction)
+
+
+class PayoutModal(discord.ui.Modal, title="บัญชีรับเงินของฉัน"):
+    bank = discord.ui.TextInput(label="ธนาคาร หรือ พร้อมเพย์", placeholder="เช่น กสิกรไทย / พร้อมเพย์", max_length=40)
+    account_no = discord.ui.TextInput(
+        label="เลขบัญชี / เบอร์หรือเลขบัตรพร้อมเพย์", placeholder="เช่น 123-4-56789-0", max_length=25
+    )
+    account_name = discord.ui.TextInput(label="ชื่อบัญชี (ตามหน้าสมุด)", max_length=80)
+
+    def __init__(self, current: dict | None) -> None:
+        super().__init__()
+        if current:
+            self.bank.default = current["bank"]
+            self.account_no.default = current["account_no"]
+            self.account_name.default = current["account_name"]
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        cog: StaffPanelCog = interaction.client.get_cog("StaffPanelCog")  # type: ignore[assignment]
+        await cog.save_payout(
+            interaction,
+            str(self.bank.value).strip(),
+            str(self.account_no.value).strip(),
+            str(self.account_name.value).strip(),
+        )
+
+
+def mask_account(no: str) -> str:
+    """แสดงเลขบัญชีแบบซ่อนบางส่วน (ใช้ในข้อความที่คนอื่นอาจเห็น)"""
+    digits = [c for c in no if c.isdigit()]
+    return f"xxx-{''.join(digits[-4:])}" if len(digits) > 4 else no
 
 
 class StaffPanelCog(commands.Cog):
@@ -64,43 +100,98 @@ class StaffPanelCog(commands.Cog):
     async def _deny(self, interaction: discord.Interaction) -> bool:
         return await self.bot.get_cog("AttendanceCog")._deny_if_not_staff(interaction)
 
+    # -------------------------------------------------------- บัญชีรับเงิน
+    async def open_payout(self, interaction: discord.Interaction) -> None:
+        if await self._deny(interaction):
+            return
+        await interaction.response.send_modal(PayoutModal(await self.db.get_payout(interaction.user.id)))
+
+    async def save_payout(self, interaction: discord.Interaction, bank: str, account_no: str, account_name: str) -> None:
+        cleaned = account_no.replace(" ", "")
+        digits = sum(c.isdigit() for c in cleaned)
+        if not all(c.isdigit() or c == "-" for c in cleaned) or not 9 <= digits <= 15:
+            await interaction.response.send_message(
+                "⚠️ เลขบัญชี/พร้อมเพย์ต้องเป็นตัวเลข 9–15 หลัก (ใส่ขีด - ได้) ค่ะ", ephemeral=True
+            )
+            return
+
+        # ตอบ Discord ก่อน (ต้องภายใน 3 วินาที) — การเขียน Google Sheets อาจช้ากว่านั้น
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        now = dt.datetime.now(self.cfg.tz)
+        await self.db.set_payout(interaction.user.id, bank, cleaned, account_name, now.isoformat())
+        synced = await self.bot.sheets.upsert_payout_row(
+            [
+                interaction.user.display_name,
+                str(interaction.user.id),
+                bank,
+                cleaned,
+                account_name,
+                now.strftime("%d/%m/%Y %H:%M"),
+            ]
+        )
+        embed = discord.Embed(
+            title="💳 บันทึกบัญชีรับเงินแล้ว",
+            description=rows_text([
+                ("🏦", "ธนาคาร / ช่องทาง", bank),
+                ("🔢", "เลขบัญชี", f"`{cleaned}`"),
+                ("👤", "ชื่อบัญชี", account_name),
+            ]),
+            color=COLOR_OK,
+        )
+        embed.set_footer(
+            text="ข้อมูลนี้เห็นเฉพาะคุณกับแอดมิน" + (" · อัปเดตใน Google Sheets แล้ว" if synced else "")
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+        payments = self.bot.get_cog("PaymentsCog")
+        if payments is not None:
+            await payments.notify_admin_text(
+                f"💳 {interaction.user.mention} อัปเดตบัญชีรับเงิน: {bank} {mask_account(cleaned)}"
+            )
+
+    # ---------------------------------------------------------- รายได้
     async def send_my_income(self, interaction: discord.Interaction) -> None:
         if await self._deny(interaction):
             return
         now_local = dt.datetime.now(self.cfg.tz)
-        start = cycle_start_local(now_local, self.cfg)
+        start = await period_start(self.db, self.cfg, now_local)
         me = interaction.user.id
-        jobs = [
-            j
-            for j in await self.db.jobs_paid_between(to_iso(start), to_iso(now_local))
-            if me in job_shares(j)
-        ]
+        jobs = [j for j in await self.db.jobs_paid_between(to_iso(start), to_iso(now_local)) if me in job_shares(j)]
         gross = sum(j["total_price"] for j in jobs)
         share = sum(job_shares(j)[me] for j in jobs)
-
-        embed = discord.Embed(title="💰 รายได้ของคุณ (รอบปัจจุบัน)", color=COLOR_OK)
-        embed.add_field(name="ตั้งแต่", value=fmt_datetime(start, self.cfg.tz), inline=True)
-        embed.add_field(name="บิลที่ชำระแล้ว", value=f"{len(jobs)} ใบ", inline=True)
-        embed.add_field(name="ยอดบิลรวม", value=money(gross), inline=True)
         donated = 0.0
         donate = self.bot.get_cog("DonateCog")
         if donate is not None:
-            donated = (await donate.totals_between(start, now_local))["per_staff"].get(interaction.user.id, 0.0)
+            donated = (await donate.totals_between(start, now_local))["per_staff"].get(me, 0.0)
         commission = sum(
             float(v.get("commission") or 0)
             for v in await self.db.vip_sales_between(to_iso(start), to_iso(now_local))
-            if v.get("seller_id") == interaction.user.id
+            if v.get("seller_id") == me
         )
-        embed.add_field(name="ส่วนแบ่งจากบิล", value=money(share), inline=True)
+
+        embed = discord.Embed(
+            title="💰 รายได้ของคุณ · รอบปัจจุบัน",
+            description=(
+                f"## {money(share + donated + commission)}\n"
+                f"┗ รวมส่วนแบ่งบิล โดเนท และค่าคอม VIP ตั้งแต่ {fmt_datetime(start, self.cfg.tz)}"
+            ),
+            color=COLOR_OK,
+        )
+        embed.add_field(name="🧾 ส่วนแบ่งจากบิล", value=f"{money(share)}\n┗ {len(jobs)} ใบ · ยอดบิลรวม {money(gross)}", inline=False)
         embed.add_field(name="🎁 โดเนทที่ได้รับ", value=money(donated), inline=True)
         embed.add_field(name="💎 ค่าคอม VIP", value=money(commission), inline=True)
-        embed.add_field(name="รวมทั้งหมด", value=f"**{money(share + donated + commission)}**", inline=False)
         if jobs:
             lines = [
-                f"`#{j['id']}` {self.cfg.service_names(j['services'])} · แบ่ง {money(job_shares(j)[me])}"
+                f"`#{j['id']}` {self.cfg.service_names(j['services'])}\n┗ แบ่ง **{money(job_shares(j)[me])}**"
                 for j in jobs[-10:]
             ]
-            embed.add_field(name="บิลล่าสุด (สูงสุด 10 ใบ)", value="\n".join(lines)[:1024], inline=False)
+            while len("\n".join(lines)) > 1024:
+                lines.pop(0)
+            embed.add_field(name="🕒 บิลล่าสุด (สูงสุด 10 ใบ)", value="\n".join(lines), inline=False)
+        if await self.db.get_payout(me) is None:
+            embed.add_field(
+                name="⚠️ ยังไม่ได้ใส่บัญชีรับเงิน", value="กด 💳 **บัญชีรับเงิน** เพื่อให้แอดมินโอนให้ได้ค่ะ", inline=False
+            )
         embed.set_footer(text="นับเฉพาะบิลที่ชำระแล้ว · ยอดสุดท้ายยึดตามสรุปตัดรอบของแอดมิน")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -113,17 +204,17 @@ class StaffPanelCog(commands.Cog):
             for j in await self.db.active_jobs()
             if interaction.user.id in job_shares(j) and from_iso(j["end_time"]) > now
         ]
-        embed = discord.Embed(title="📋 งานของคุณที่ยังไม่จบ", color=COLOR_MAIN)
+        embed = discord.Embed(title=f"📋 งานของคุณที่ยังไม่จบ ({len(jobs)})", color=COLOR_MAIN)
         if not jobs:
-            embed.description = "ตอนนี้ไม่มีงานค้างค่ะ"
+            embed.description = "ตอนนี้ไม่มีงานค้างค่ะ ☕"
         else:
             lines = []
             for j in sorted(jobs, key=lambda j: j["start_time"])[:15]:
                 start, end = from_iso(j["start_time"]), from_iso(j["end_time"])
                 lines.append(
-                    f"`#{j['id']}` <@{j['customer_id']}> · {self.cfg.service_names(j['services'])}\n"
-                    f"　{discord_ts(start)}–{discord_ts(end)} · ห้อง {self.cfg.room_name(j.get('room'))} · "
-                    f"{STATUS_LABEL.get(j['status'], j['status'])}"
+                    f"🧾 **#{j['id']}** · {STATUS_LABEL.get(j['status'], j['status'])}\n"
+                    f"┗ 👤 <@{j['customer_id']}> · 🛎️ {self.cfg.service_names(j['services'])}\n"
+                    f"┗ 🕒 {discord_ts(start)}–{discord_ts(end)} · 🚪 {self.cfg.room_name(j.get('room'))}"
                 )
             embed.description = "\n".join(lines)[:4000]
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -137,24 +228,25 @@ class StaffPanelCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         removed = await purge_old_panels(interaction.channel, self.bot.user.id, "olp:staff:")
 
-        cutoff = self.bot.get_cog("AttendanceCog")._cutoff_today()
         embed = panel_embed(
-            "🧑‍💼 OLP-Noir · เมนูพนักงาน",
-            "กดปุ่มได้เลย ผลลัพธ์เห็นเฉพาะคุณ 🤍",
+            f"🧑‍💼 {self.cfg.shop_name} · เมนูพนักงาน",
+            "กดปุ่มได้เลย ผลลัพธ์จะเห็นเฉพาะคุณ",
             [
-                ("🕒 ลงเวลา", [
-                    ("🟢 เข้างานทำงานวันนี้", f"กดครั้งเดียวพอ ไม่ต้องกดออกงาน บอทตัดให้ตอน {cutoff:%H:%M} น."),
-                    ("↩️ ยกเลิกเข้างาน", "กดผิด หรือสุดท้ายไม่ได้มาทำงาน"),
+                ("🕒 ลงเวลา & ทีม", [
+                    ("🟢 เข้างาน", "เลือกงานที่รับวันนี้ และคนที่ไม่รับเข้าห้องด้วย"),
+                    ("↩️ ยกเลิกเข้างาน", "กดผิด กดยกเลิกได้ (ไม่นับชั่วโมง)"),
+                    ("👥 มาทำงานวันนี้", "ใครเข้างานบ้าง และรับงานแบบไหน"),
                 ]),
-                ("👤 ของฉัน", [
-                    ("🕒 ชั่วโมงของฉัน", "ชั่วโมงสะสมของรอบนี้"),
-                    ("💰 รายได้รอบนี้", "ส่วนแบ่งจากบิล + โดเนทที่ได้รับ"),
+                ("👤 ข้อมูลของฉัน", [
+                    ("🕒 ชั่วโมงของฉัน", "ชั่วโมงสะสมรอบนี้"),
+                    ("💰 รายได้รอบนี้", "ส่วนแบ่งจากบิล + โดเนท + ค่าคอม VIP"),
                     ("📋 งานของฉัน", "บิลที่ยังไม่จบเวลา"),
                 ]),
-                ("👥 ทีม", [
-                    ("👥 คนมาทำงานวันนี้", "ใครกดเข้างานแล้วบ้าง"),
+                ("⚙️ ตั้งค่าของฉัน", [
+                    ("💳 บัญชีรับเงิน", "ใส่บัญชีไว้ให้แอดมินโอนส่วนแบ่ง"),
                 ]),
             ],
+            footer=f"ไม่ต้องกดออกงาน บอทตัดให้อัตโนมัติทุก {self.bot.get_cog('AttendanceCog').cutoff_label()}",
             guild=interaction.guild,
         )
         await interaction.channel.send(embed=embed, view=StaffPanel())

@@ -9,8 +9,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core.embeds import COLOR_DANGER, COLOR_GOLD, COLOR_INFO, COLOR_OK, COLOR_WARN
+from core.embeds import COLOR_DANGER, COLOR_GOLD, COLOR_INFO, COLOR_OK, COLOR_WARN, dm_embed
 from core.pricing import apply_discount
+from core.staffpick import PagedSelect, role_staff
 from core.utils import fmt_datetime, from_iso, is_admin, money, now_utc, send_dm, to_iso
 from core.vip_logic import (
     active_tier,
@@ -43,17 +44,6 @@ class DiscountModal(discord.ui.Modal, title="ยืนยันการสั�
         await self.shop.checkout(interaction, str(self.code).strip())
 
 
-def staff_members(cfg, guild: discord.Guild | None) -> list[discord.Member]:
-    if guild is None:
-        return []
-    members: dict[int, discord.Member] = {}
-    for role_id in cfg.staff_role_ids:
-        role = guild.get_role(role_id)
-        if role is not None:
-            members.update({m.id: m for m in role.members if not m.bot})
-    return sorted(members.values(), key=lambda m: m.display_name.lower())
-
-
 class VipShopView(discord.ui.View):
     def __init__(self, cog: "VipCog", buyer_id: int, guild: discord.Guild | None = None) -> None:
         super().__init__(timeout=600)
@@ -63,20 +53,21 @@ class VipShopView(discord.ui.View):
         self.package_key: str | None = None
         self.seller_id: int | None = None
 
-        staff = staff_members(self.cfg, guild)
+        staff = role_staff(self.cfg, guild)
         if staff:
             pct = self.cfg.vip_commission_percent
-            self.seller_select = discord.ui.Select(
+            # พนักงานเกิน 25 คน → มีปุ่ม ◀️ ▶️ เปลี่ยนหน้า
+            self.seller_select = PagedSelect(
+                self,
+                [discord.SelectOption(label="ไม่มี / ซื้อเอง", value="none", emoji="🏠")]
+                + [discord.SelectOption(label=m.display_name[:100], value=str(m.id), emoji="💃") for m in staff],
                 placeholder=f"💃 พนักงานที่แนะนำ (ได้ค่าคอม {pct:g}%) · ไม่บังคับ",
                 row=1,
-                options=[discord.SelectOption(label="ไม่มี / ซื้อเอง", value="none", emoji="🏠", default=True)]
-                + [
-                    discord.SelectOption(label=m.display_name[:100], value=str(m.id), emoji="💃")
-                    for m in staff[:24]
-                ],
+                nav_row=2,
+                on_select=self._on_seller,
             )
-            self.seller_select.callback = self._on_seller
-            self.add_item(self.seller_select)
+            self.seller_select.selected = ["none"]
+            self.seller_select.refresh()
 
         purchasable_tiers = {t["key"] for t in self.cfg.purchasable_vip_tiers()}
         packages = [p for p in self.cfg.vip_packages if p["tier"] in purchasable_tiers]
@@ -101,15 +92,15 @@ class VipShopView(discord.ui.View):
         return interaction.user.id == self.buyer_id
 
     async def _on_seller(self, interaction: discord.Interaction) -> None:
-        value = self.seller_select.values[0]
+        value = self.seller_select.selected[0]
         self.seller_id = None if value == "none" else int(value)
-        for opt in self.seller_select.options:
-            opt.default = opt.value == value
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
     async def _on_package(self, interaction: discord.Interaction) -> None:
         value = self.package_select.values[0]
         self.package_key = None if value == "none" else value
+        for opt in self.package_select.options:  # ให้ตัวที่เลือกค้างอยู่ในช่องหลังรีเฟรช
+            opt.default = opt.value == value
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
     def embed(self) -> discord.Embed:
@@ -374,6 +365,11 @@ class VipCog(commands.Cog):
         if self.cfg.vip_tier(pkg["tier"]) is None:
             return False, f"ไม่พบระดับ VIP `{pkg['tier']}` ใน config"
 
+        # จองรายการก่อนต่ออายุ — แอดมิน 2 คนกดพร้อมกัน จะไม่ได้วันหมดอายุเพิ่ม 2 รอบ
+        if not await self.db.claim(
+            "vip_orders", order_id, ["AWAITING_PAYMENT", "SLIP_PENDING"], status="ACTIVE", paid_at=to_iso(now_utc())
+        ):
+            return False, "คำสั่งซื้อนี้ถูกดำเนินการไปแล้ว (ยืนยัน/ยกเลิกแล้ว)"
         try:
             new_expiry_local, new_streak, role_note, tier_cfg = await self._apply_grant(
                 guild_id=order["guild_id"],
@@ -383,24 +379,26 @@ class VipCog(commands.Cog):
                 months=int(pkg["months"]),
                 package_key=order["package_key"],
             )
-        except ValueError as exc:
-            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001 - ให้ VIP ไม่สำเร็จ ต้องคืนสถานะให้กดยืนยันใหม่ได้
+            log.exception("ให้สิทธิ์ VIP ของคำสั่งซื้อ V#%s ไม่สำเร็จ", order_id)
+            await self.db.update_vip_order(order_id, status=order["status"], paid_at=None)
+            return False, f"ให้สิทธิ์ VIP ไม่สำเร็จ ลองกดใหม่อีกครั้ง ({exc})"
 
-        now_iso = to_iso(now_utc())
-        expires_iso = to_iso(new_expiry_local)
-        await self.db.update_vip_order(order_id, status="ACTIVE", paid_at=now_iso, expires_at=expires_iso)
-        await self.db.clear_pending_slip(order["customer_id"])
+        await self.db.update_vip_order(order_id, expires_at=to_iso(new_expiry_local))
+        payments = self.bot.get_cog("PaymentsCog")
+        await payments.release_pending_slip(order["customer_id"], "VIP", order_id)
+        await payments.clear_stale_meta("VIP", order_id)
 
         await send_dm(
             self.bot,
             order["customer_id"],
-            embed=discord.Embed(
-                title="🎉 ได้ VIP แล้ว!",
-                description=(
-                    f"ระดับ **{tier_cfg.get('emoji', '')} {tier_cfg['name']}**\n"
-                    f"หมดอายุ: **{fmt_datetime(new_expiry_local, self.cfg.tz)}**\n\n"
-                    "มาใช้บริการครั้งหน้า ราคาและสิทธิ์ฟรีจะคิดตามระดับ VIP ให้เลยค่ะ 💎"
-                ),
+            embed=dm_embed(
+                "🎉 ได้ VIP แล้ว!",
+                [
+                    ("💎", "ระดับ", f"**{tier_cfg.get('emoji', '')} {tier_cfg['name']}**"),
+                    ("📅", "หมดอายุ", f"**{fmt_datetime(new_expiry_local, self.cfg.tz)}**"),
+                ],
+                note="มาใช้บริการครั้งหน้า ราคาและสิทธิ์ฟรีจะคิดตามระดับ VIP ให้เลยค่ะ",
                 color=COLOR_OK,
             ),
         )
@@ -412,16 +410,18 @@ class VipCog(commands.Cog):
             await send_dm(
                 self.bot,
                 order["seller_id"],
-                embed=discord.Embed(
-                    title="💎 ได้ค่าคอม VIP",
-                    description=(
-                        f"<@{order['customer_id']}> ซื้อ **{pkg['name']}** โดยเลือกคุณเป็นคนแนะนำ\n"
-                        f"ค่าคอมของคุณ **{money(order['commission'])}** (นับรวมในรายได้รอบนี้)"
-                    ),
+                embed=dm_embed(
+                    "💎 ได้ค่าคอม VIP",
+                    [
+                        ("👤", "ลูกค้า", f"<@{order['customer_id']}>"),
+                        ("💎", "แพ็กเกจ", pkg["name"]),
+                        ("💜", "ค่าคอมของคุณ", f"**{money(order['commission'])}**"),
+                    ],
+                    note="ลูกค้าเลือกคุณเป็นคนแนะนำ นับรวมในรายได้รอบนี้แล้วค่ะ",
                     color=COLOR_GOLD,
                 ),
             )
-        await self.bot.get_cog("PaymentsCog").log_vip_to_sheet(order)
+        await payments.log_vip_to_sheet(order)
         seller_note = f"\nค่าคอม {money(order['commission'])} ให้ <@{order['seller_id']}>" if order.get("seller_id") else ""
 
         return True, (

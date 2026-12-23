@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .config import Config
@@ -54,51 +55,55 @@ async def quote_services(
     percent_base = 0.0
     extra_pool = 0.0
 
-    for key in service_keys:
+    # key ซ้ำ = บริการคิดต่อหน่วย (per_unit เช่น Drink Shot 3 ช็อต) — คิดเงินทุกหน่วย แต่นับเวลาครั้งเดียว
+    for key, units in Counter(service_keys).items():
         svc = cfg.service(key)
         if svc is None:
             continue
-        duration += int(svc.get("duration_minutes", 60))
+        unit_text = f" ×{units}" if units > 1 else ""
+        duration += int(svc.get("duration_minutes", 60)) * (1 if svc.get("per_unit") else units)
         entry = cfg.service_pricing_entry(svc, tier)
 
+        price = 0.0
         if isinstance(entry, dict):
             if entry.get("unlimited"):
-                price = 0.0
-                lines.append((f"{svc['name']} (สิทธิ์ไม่จำกัด)", 0.0))
+                lines.append((f"{svc['name']}{unit_text} (สิทธิ์ไม่จำกัด)", 0.0))
             else:
                 free_limit = int(entry.get("free_per_month", 0))
                 used = await db.get_quota_used(customer_id, key, cycle)
-                if used < free_limit:
-                    price = 0.0
-                    quota_services.append(key)
-                    lines.append((f"{svc['name']} (สิทธิ์ฟรี {used + 1}/{free_limit} เดือนนี้)", 0.0))
-                else:
-                    price = float(entry.get("after_price", 0))
-                    lines.append((f"{svc['name']} (ใช้สิทธิ์ฟรีครบแล้ว)", price))
+                for _ in range(units):
+                    if used < free_limit:
+                        used += 1
+                        quota_services.append(key)
+                        lines.append((f"{svc['name']} (สิทธิ์ฟรี {used}/{free_limit} เดือนนี้)", 0.0))
+                    else:
+                        after = float(entry.get("after_price", 0))
+                        price += after
+                        lines.append((f"{svc['name']} (ใช้สิทธิ์ฟรีครบแล้ว)", after))
         else:
-            price = float(entry)
-            lines.append((svc["name"], price))
+            price = float(entry) * units
+            lines.append((svc["name"] + unit_text, price))
 
         total += price
         if svc.get("staff_share") is not None:
             # ส่วนพนักงานตายตัวต่อครั้ง (ใช้สิทธิ์ฟรี VIP ร้านออกให้ พนักงานยังได้เต็ม)
-            fixed_staff += float(svc["staff_share"])
+            fixed_staff += float(svc["staff_share"]) * units
         else:
             percent_base += price
 
         # 👥 ค่าพนักงานเพิ่ม (เกินจำนวนที่รวมในราคาแล้ว) → ส่วนใหญ่เป็นของพนักงาน ทุกคนได้ใกล้เคียงมาคนเดียว
         more_staff = extra_staff_count(svc, staff_count)
         if more_staff and svc.get("extra_staff_price"):
-            add = more_staff * float(svc["extra_staff_price"])
-            lines.append((f"พนักงานเพิ่ม ({svc['name']}) {more_staff} คน", add))
+            add = more_staff * float(svc["extra_staff_price"]) * units
+            lines.append((f"พนักงานเพิ่ม ({svc['name']}{unit_text}) {more_staff} คน", add))
             total += add
             extra_pool += add * float(svc.get("extra_staff_percent", 100)) / 100.0
 
         # 👤 ค่าลูกค้าเพิ่ม (คนที่ 2 ขึ้นไป)
         more_cust = max(0, customer_count - 1)
         if more_cust and svc.get("extra_customer_price"):
-            add = more_cust * float(svc["extra_customer_price"])
-            lines.append((f"ลูกค้าเพิ่ม ({svc['name']}) {more_cust} คน", add))
+            add = more_cust * float(svc["extra_customer_price"]) * units
+            lines.append((f"ลูกค้าเพิ่ม ({svc['name']}{unit_text}) {more_cust} คน", add))
             total += add
             extra_pool += add * float(svc.get("extra_customer_percent", 100)) / 100.0
 

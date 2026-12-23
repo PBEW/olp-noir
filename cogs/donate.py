@@ -10,8 +10,9 @@ from discord import app_commands
 from discord.ext import commands
 
 from core.cycle import cycle_start_local
-from core.embeds import COLOR_DANGER, COLOR_GOLD, COLOR_OK, payment_embed
-from core.utils import display_name, fmt_datetime, money, now_utc, send_dm, to_iso
+from core.embeds import COLOR_DANGER, COLOR_GOLD, COLOR_OK, dm_embed, payment_embed
+from core.staffpick import PagedSelect, role_staff
+from core.utils import display_name, money, now_utc, send_dm, to_iso
 
 log = logging.getLogger("olp.donate")
 
@@ -61,24 +62,23 @@ class DonateDetailModal(discord.ui.Modal, title="🎁 โดเนท"):
 class DonateView(discord.ui.View):
     """แผงเลือกผู้รับ + การแสดงชื่อ (เห็นเฉพาะลูกค้าคนนั้น)"""
 
-    def __init__(self, staff: list[discord.Member]) -> None:
+    def __init__(self, cfg, staff: list[discord.Member]) -> None:
         super().__init__(timeout=600)
         self.recipient_id: int | None = None
         self.anonymous = False
+        options = [discord.SelectOption(label=f"ร้าน {cfg.shop_name}"[:100], value=SHOP, emoji="🏠")]
+        options += [discord.SelectOption(label=m.display_name[:100], value=str(m.id), emoji="💃") for m in staff]
+        # พนักงานเกิน 25 คน → มีปุ่ม ◀️ ▶️ เปลี่ยนหน้า
+        self.recipient = PagedSelect(
+            self, options, placeholder="1) โดเนทให้ใคร", row=0, nav_row=3, on_select=self._on_recipient
+        )
+        self.recipient.selected = [SHOP]
+        self.recipient.refresh()
 
-        options = [discord.SelectOption(label="ร้าน OLP-Noir", value=SHOP, emoji="🏠", default=True)]
-        options += [
-            discord.SelectOption(label=m.display_name[:100], value=str(m.id), emoji="💃") for m in staff[:24]
-        ]
-        self.recipient.options = options
-
-    @discord.ui.select(placeholder="1) โดเนทให้ใคร", row=0)
-    async def recipient(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
-        value = select.values[0]
+    async def _on_recipient(self, interaction: discord.Interaction) -> None:
+        value = self.recipient.selected[0]
         self.recipient_id = None if value == SHOP else int(value)
-        for opt in select.options:
-            opt.default = opt.value == value
-        await interaction.response.defer()
+        await interaction.response.edit_message(view=self)
 
     @discord.ui.select(
         placeholder="2) แสดงชื่อในประกาศขอบคุณ",
@@ -115,16 +115,6 @@ class DonateCog(commands.Cog):
         """ส่วนที่โฮสต์ได้รับเมื่อโดเนทให้โฮสต์โดยตรง (ที่เหลือเข้าร้าน)"""
         return float(self.cfg.get("donate.staff_percent", 100))
 
-    def _staff_members(self, guild: discord.Guild | None) -> list[discord.Member]:
-        if guild is None:
-            return []
-        members: dict[int, discord.Member] = {}
-        for role_id in self.cfg.staff_role_ids:
-            role = guild.get_role(role_id)
-            if role is not None:
-                members.update({m.id: m for m in role.members if not m.bot})
-        return sorted(members.values(), key=lambda m: m.display_name.lower())
-
     # ----------------------------------------------------- ฝั่งลูกค้า
     async def open_donate(self, interaction: discord.Interaction) -> None:
         embed = discord.Embed(
@@ -138,7 +128,7 @@ class DonateCog(commands.Cog):
             color=COLOR_GOLD,
         )
         await interaction.response.send_message(
-            embed=embed, view=DonateView(self._staff_members(interaction.guild)), ephemeral=True
+            embed=embed, view=DonateView(self.cfg, role_staff(self.cfg, interaction.guild, exclude=[interaction.user.id])), ephemeral=True
         )
 
     async def create_and_bill(
@@ -151,9 +141,10 @@ class DonateCog(commands.Cog):
         anonymous: bool,
     ) -> None:
         donor = interaction.user
+        await interaction.response.defer(ephemeral=True)  # ส่ง DM อาจเกิน 3 วินาที
         pending = await self.db.get_pending_slip(donor.id)
         if pending is not None and pending["kind"] != "DON":
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "ยังมีบิลหรือ VIP ที่รอจ่ายอยู่ ส่งสลิปอันนั้นก่อนแล้วค่อยมาโดเนทนะคะ",
                 ephemeral=True,
             )
@@ -161,8 +152,8 @@ class DonateCog(commands.Cog):
         if pending is not None:
             # โดเนทใหม่แทนรายการโดเนทเดิมที่ยังไม่ได้ส่งสลิป
             old = await self.db.get_donation(pending["ref_id"])
-            if old is not None and old["status"] == "AWAITING_PAYMENT":
-                await self.db.update_donation(old["id"], status="CANCELLED")
+            if old is not None:
+                await self.db.claim("donations", old["id"], ["AWAITING_PAYMENT"], status="CANCELLED")
 
         staff_share = round(amount * self.staff_percent / 100, 2) if recipient_id else 0.0
         donation_id = await self.db.create_donation(
@@ -177,7 +168,7 @@ class DonateCog(commands.Cog):
             created_at=to_iso(now_utc()),
         )
 
-        target = f"<@{recipient_id}>" if recipient_id else "ร้าน OLP-Noir"
+        target = f"<@{recipient_id}>" if recipient_id else f"ร้าน {self.cfg.shop_name}"
         embed = payment_embed(
             self.cfg,
             title="🎁 ยอดโดเนท",
@@ -187,14 +178,14 @@ class DonateCog(commands.Cog):
         await self.db.set_pending_slip(donor.id, "DON", donation_id, to_iso(now_utc()))
         sent = await send_dm(self.bot, donor.id, embed=embed)
         if sent is None:
-            await self.db.update_donation(donation_id, status="CANCELLED")
-            await self.db.clear_pending_slip(donor.id)
-            await interaction.response.send_message(
+            await self.db.claim("donations", donation_id, ["AWAITING_PAYMENT"], status="CANCELLED")
+            await self.bot.get_cog("PaymentsCog").release_pending_slip(donor.id, "DON", donation_id)
+            await interaction.followup.send(
                 "❌ บอทส่ง DM หาคุณไม่ได้ ลองเปิดรับ DM จากสมาชิกในเซิร์ฟเวอร์ แล้วกดใหม่อีกทีนะคะ",
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ ส่งรายละเอียดการโอน {money(amount)} ไปทาง DM แล้วค่ะ โอนแล้วส่งสลิปใน DM ได้เลย",
             ephemeral=True,
         )
@@ -209,52 +200,65 @@ class DonateCog(commands.Cog):
         if donation["status"] == "CANCELLED":
             return False, "รายการนี้ถูกยกเลิกไปแล้ว"
 
-        await self.db.update_donation(donation_id, status="PAID", paid_at=to_iso(now_utc()))
-        await self.db.clear_pending_slip(donation["donor_id"])
+        # เปลี่ยนสถานะแบบมีเงื่อนไข — แอดมิน 2 คนกดพร้อมกัน จะประกาศ/ลงบัญชีแค่ครั้งเดียว
+        if not await self.db.claim(
+            "donations", donation_id, ["AWAITING_PAYMENT", "SLIP_PENDING"], status="PAID", paid_at=to_iso(now_utc())
+        ):
+            return False, "รายการนี้ถูกดำเนินการไปแล้ว"
+        payments = self.bot.get_cog("PaymentsCog")
+        await payments.release_pending_slip(donation["donor_id"], "DON", donation_id)
+        await payments.clear_stale_meta("DON", donation_id)
         donation = await self.db.get_donation(donation_id)
 
         await send_dm(
             self.bot,
             donation["donor_id"],
-            embed=discord.Embed(
-                title="💖 ขอบคุณสำหรับการโดเนท",
-                description=f"แอดมินยืนยันยอด **{money(donation['amount'])}** แล้วค่ะ ขอบคุณมากนะคะ",
+            embed=dm_embed(
+                "💖 ขอบคุณสำหรับการโดเนท",
+                [
+                    ("🎁", "รายการ", f"`D#{donation_id}`"),
+                    ("💰", "ยอด", f"**{money(donation['amount'])}**"),
+                ],
+                note="แอดมินยืนยันยอดแล้ว ขอบคุณมากนะคะ",
                 color=COLOR_OK,
             ),
         )
         if donation["recipient_id"]:
             donor_text = "ผู้ไม่ประสงค์ออกนาม" if donation["anonymous"] else f"<@{donation['donor_id']}>"
-            body = f"{donor_text} โดเนทให้คุณ **{money(donation['amount'])}**"
+            rows = [("👤", "จาก", donor_text), ("💰", "ยอด", f"**{money(donation['amount'])}**")]
             if donation["staff_share"] != donation["amount"]:
-                body += f"\nส่วนของคุณ: **{money(donation['staff_share'])}**"
+                rows.append(("💜", "ส่วนของคุณ", f"**{money(donation['staff_share'])}**"))
             if donation.get("message"):
-                body += f"\nข้อความ: {donation['message']}"
+                rows.append(("💬", "ข้อความ", donation["message"]))
             await send_dm(
                 self.bot,
                 donation["recipient_id"],
-                embed=discord.Embed(title="🎁 มีคนโดเนทให้คุณ", description=body, color=COLOR_GOLD),
+                embed=dm_embed("🎁 มีคนโดเนทให้คุณ", rows, color=COLOR_GOLD),
             )
 
         await self._announce(donation)
         await self._log_to_sheet(donation)
-        return True, f"ยืนยันโดเนทแล้ว โดย {admin.mention} — `D#{donation_id}` {money(donation['amount'])}"
+        return True, f"ยืนยันโดเนทแล้ว โดย {admin.mention} · `D#{donation_id}` {money(donation['amount'])}"
 
     async def reject(self, donation_id: int, admin: discord.abc.User, reason: str = "") -> tuple[bool, str]:
         donation = await self.db.get_donation(donation_id)
         if donation is None:
             return False, "ไม่พบรายการโดเนทนี้"
-        if donation["status"] in ("PAID", "CANCELLED"):
+        if not await self.db.claim("donations", donation_id, ["AWAITING_PAYMENT", "SLIP_PENDING"], status="CANCELLED"):
             return False, "รายการนี้ปิดไปแล้ว"
-        await self.db.update_donation(donation_id, status="CANCELLED")
-        await self.db.clear_pending_slip(donation["donor_id"])
-        note = discord.Embed(
-            title="❌ รายการโดเนทถูกยกเลิก",
-            description="แอดมินตรวจสลิปไม่ผ่าน หากมีข้อสงสัยติดต่อแอดมินได้เลยค่ะ",
-            color=COLOR_DANGER,
+        payments = self.bot.get_cog("PaymentsCog")
+        await payments.release_pending_slip(donation["donor_id"], "DON", donation_id)
+        await payments.clear_stale_meta("DON", donation_id)
+        await send_dm(
+            self.bot,
+            donation["donor_id"],
+            embed=dm_embed(
+                "❌ รายการโดเนทถูกยกเลิก",
+                [("🎁", "รายการ", f"`D#{donation_id}`"), *([("📝", "เหตุผล", reason)] if reason else [])],
+                note="แอดมินตรวจสลิปไม่ผ่าน หากมีข้อสงสัย พิมพ์ถามแอดมินใน DM นี้ได้เลยค่ะ",
+                color=COLOR_DANGER,
+            ),
         )
-        if reason:
-            note.add_field(name="เหตุผล", value=reason, inline=False)
-        await send_dm(self.bot, donation["donor_id"], embed=note)
         suffix = f"\nเหตุผล: {reason}" if reason else ""
         return True, f"ยกเลิกโดเนท `D#{donation_id}` แล้ว โดย {admin.mention}{suffix}"
 
@@ -263,7 +267,7 @@ class DonateCog(commands.Cog):
         if channel is None:
             return
         donor_text = "🕶️ ผู้ไม่ประสงค์ออกนาม" if donation["anonymous"] else f"<@{donation['donor_id']}>"
-        target = f"<@{donation['recipient_id']}>" if donation["recipient_id"] else "ร้าน OLP-Noir"
+        target = f"<@{donation['recipient_id']}>" if donation["recipient_id"] else f"ร้าน {self.cfg.shop_name}"
         embed = discord.Embed(
             title="💖 ขอบคุณสำหรับการโดเนท",
             description=f"{donor_text} โดเนท **{money(donation['amount'])}** ให้ {target}",

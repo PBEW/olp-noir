@@ -16,8 +16,11 @@ from core.embeds import (
     COLOR_GOLD,
     COLOR_INFO,
     COLOR_OK,
+    COLOR_WARN,
+    dm_embed,
     job_embed,
     payment_embed,
+    rows_text,
 )
 from core.utils import (
     display_name,
@@ -33,6 +36,12 @@ from core.utils import (
 )
 
 log = logging.getLogger("olp.payments")
+
+OPEN_BILL = ["PENDING_STAFF", "ACCEPTED", "SLIP_PENDING"]  # บิลที่ยังไม่ได้จ่ายเงิน
+
+
+def _minutes(value: dt.timedelta) -> int:
+    return int(value.total_seconds() // 60)
 
 
 # --------------------------------------------------------------------- ปุ่ม
@@ -223,6 +232,43 @@ class PaymentsCog(commands.Cog):
             topic="slip",
         )
 
+    async def release_pending_slip(self, customer_id: int, kind: str, ref_id: int) -> None:
+        """ปิดช่องรอสลิปของรายการนี้ (ถ้ายังชี้อยู่) แล้วชี้ไปที่รายการอื่นที่ลูกค้ายังค้างจ่าย
+
+        ลูกค้ามีได้ช่องเดียว — ถ้ามีบิลค้างจ่าย 2 ใบ (เช่น บิลหลัก + บิลต่อเวลา) ใบหลังจะทับใบแรก
+        พอใบหลังจบ ต้องย้ายช่องกลับไปที่ใบแรก ไม่งั้นสลิปของใบแรกไม่มีทางเข้าระบบ
+        """
+        if not await self.db.clear_pending_slip(customer_id, kind, ref_id):
+            return
+        waiting = (
+            ("JOB", "บิล", "#",
+             "SELECT id, total_price AS amount FROM jobs WHERE customer_id = ? AND status = 'ACCEPTED' "
+             "AND total_price > 0 ORDER BY id DESC LIMIT 1"),
+            ("VIP", "คำสั่งซื้อ VIP", "V#",
+             "SELECT id, total_price AS amount FROM vip_orders WHERE customer_id = ? "
+             "AND status = 'AWAITING_PAYMENT' ORDER BY id DESC LIMIT 1"),
+            ("DON", "โดเนท", "D#",
+             "SELECT id, amount FROM donations WHERE donor_id = ? AND status = 'AWAITING_PAYMENT' "
+             "ORDER BY id DESC LIMIT 1"),
+        )
+        for next_kind, label, mark, sql in waiting:
+            row = await self.db.fetchone(sql, (customer_id,))
+            if row is None:
+                continue
+            await self.db.set_pending_slip(customer_id, next_kind, row["id"], to_iso(now_utc()))
+            if next_kind == "JOB":  # VIP/โดเนทลูกค้ากดเอง ไม่ต้องทวง
+                await send_dm(
+                    self.bot,
+                    customer_id,
+                    embed=dm_embed(
+                        "🧾 ยังมีบิลรอชำระ",
+                        [("🧾", label, f"`{mark}{row['id']}`"), ("💰", "ยอด", f"**{money(row['amount'])}**")],
+                        note="ส่งภาพสลิปของบิลนี้ใน DM นี้ได้เลยค่ะ",
+                        color=COLOR_INFO,
+                    ),
+                )
+            return
+
     async def start_vip_payment(self, order: dict) -> None:
         package = self.cfg.vip_package(order["package_key"])
         name = package["name"] if package else order["package_key"]
@@ -256,9 +302,11 @@ class PaymentsCog(commands.Cog):
         else:
             await self.db.update_vip_order(ref_id, slip_url=attachment.url)
 
-        embed = discord.Embed(
-            title="📎 ได้รับภาพสลิปแล้ว",
-            description="ตรวจสอบภาพให้ถูกต้อง แล้วกดปุ่ม **ยืนยันส่งสลิป** เพื่อส่งให้แอดมินตรวจสอบค่ะ",
+        mark = {"JOB": "#", "VIP": "V#", "DON": "D#"}[kind]
+        embed = dm_embed(
+            "📎 ได้รับภาพสลิปแล้ว",
+            [("🧾", "รายการ", f"`{mark}{ref_id}`")],
+            note="ตรวจภาพให้ถูกต้อง แล้วกด **ยืนยันส่งสลิป** · ส่งภาพผิด ส่งภาพใหม่ได้เลยค่ะ",
             color=COLOR_GOLD,
         )
         embed.set_image(url=attachment.url)
@@ -287,46 +335,50 @@ class PaymentsCog(commands.Cog):
             )
             return
 
+        # เปลี่ยนเป็นรอตรวจแบบมีเงื่อนไข — ถ้าแอดมินเพิ่งยืนยัน/ยกเลิกไปแล้ว จะไม่ดึงสถานะกลับ
+        table = {"JOB": "jobs", "VIP": "vip_orders", "DON": "donations"}[kind]
+        if not await self.db.claim(
+            table, ref_id, ["ACCEPTED", "AWAITING_PAYMENT", "SLIP_PENDING"], status="SLIP_PENDING"
+        ):
+            await interaction.response.send_message("รายการนี้ไม่อยู่ในสถานะรอชำระเงินแล้วค่ะ", ephemeral=True)
+            return
         await interaction.response.defer()
 
         if kind == "JOB":
-            await self.db.update_job(ref_id, status="SLIP_PENDING")
-            title = f"🔎 สลิปรอตรวจสอบ — บิล #{ref_id}"
-            desc = (
-                f"ลูกค้า: <@{record['customer_id']}>\n"
-                f"พนักงาน: <@{record['staff_id']}>\n"
-                f"บริการ: {self.cfg.service_names(record['services'])}\n"
-                f"ยอด: **{money(record['total_price'])}**"
-            )
+            title = f"🔎 สลิปรอตรวจสอบ · บิล #{ref_id}"
+            rows = [
+                ("👤", "ลูกค้า", f"<@{record['customer_id']}>"),
+                ("💃", "พนักงาน", job_staff_mentions(record)),
+                ("🛎️", "บริการ", self.cfg.service_names(record["services"])),
+                ("💰", "ยอด", f"**{money(record['total_price'])}**"),
+            ]
         elif kind == "DON":
-            await self.db.update_donation(ref_id, status="SLIP_PENDING")
-            title = f"🔎 สลิปรอตรวจสอบ — โดเนท #{ref_id}"
-            target = f"<@{record['recipient_id']}>" if record["recipient_id"] else "ร้าน"
-            desc = (
-                f"ผู้โดเนท: <@{record['donor_id']}>" + (" *(ไม่เปิดเผยชื่อ)*" if record["anonymous"] else "") + "\n"
-                f"ให้: {target}\n"
-                f"ยอด: **{money(record['amount'])}**"
-            )
+            title = f"🔎 สลิปรอตรวจสอบ · โดเนท #{ref_id}"
+            rows = [
+                ("👤", "ผู้โดเนท", f"<@{record['donor_id']}>" + (" *(ไม่เปิดเผยชื่อ)*" if record["anonymous"] else "")),
+                ("🎁", "ให้", f"<@{record['recipient_id']}>" if record["recipient_id"] else "ร้าน"),
+                ("💰", "ยอด", f"**{money(record['amount'])}**"),
+            ]
             if record.get("message"):
-                desc += f"\nข้อความ: {record['message']}"
+                rows.append(("💬", "ข้อความ", record["message"]))
         else:
-            await self.db.update_vip_order(ref_id, status="SLIP_PENDING")
             package = self.cfg.vip_package(record["package_key"])
-            title = f"🔎 สลิปรอตรวจสอบ — VIP #{ref_id}"
-            desc = (
-                f"ลูกค้า: <@{record['customer_id']}>\n"
-                f"แพ็กเกจ: {package['name'] if package else record['package_key']}\n"
-                f"ยอด: **{money(record['total_price'])}**"
-            )
+            title = f"🔎 สลิปรอตรวจสอบ · VIP #{ref_id}"
+            rows = [
+                ("👤", "ลูกค้า", f"<@{record['customer_id']}>"),
+                ("💎", "แพ็กเกจ", package["name"] if package else record["package_key"]),
+                ("💰", "ยอด", f"**{money(record['total_price'])}**"),
+            ]
 
-        embed = discord.Embed(title=title, description=desc, color=COLOR_GOLD)
+        embed = discord.Embed(title=title, description=rows_text(rows), color=COLOR_GOLD)
         embed.set_image(url=record["slip_url"])
         await self.notify_admin(embed=embed, view=admin_slip_view(kind, ref_id), topic="slip")
 
         await interaction.edit_original_response(
-            embed=discord.Embed(
-                title="📤 ส่งสลิปให้แอดมินแล้ว",
-                description="รอแอดมินเช็กแป๊บนึงนะคะ ได้ผลแล้วจะแจ้งในนี้ค่ะ",
+            embed=dm_embed(
+                "📤 ส่งสลิปให้แอดมินแล้ว",
+                lead="รอแอดมินตรวจสอบสักครู่นะคะ ⏳",
+                note="ผลการตรวจจะแจ้งกลับมาทาง DM นี้ค่ะ",
                 color=COLOR_INFO,
             ),
             view=None,
@@ -350,24 +402,33 @@ class PaymentsCog(commands.Cog):
     ) -> None:
         await interaction.response.defer()
         if kind == "JOB":
-            ok, msg = await self.cancel_job(ref_id, interaction.user, reason or None)
+            # ปฏิเสธสลิป = ยกเลิกได้เฉพาะบิลที่ยังไม่จ่าย (กันแอดมินอีกคนเพิ่งยืนยันสลิปอีกใบของบิลเดียวกัน)
+            ok, msg = await self.cancel_job(
+                ref_id, interaction.user, reason or None, from_statuses=["ACCEPTED", "SLIP_PENDING"]
+            )
         elif kind == "DON":
             ok, msg = await self.bot.get_cog("DonateCog").reject(ref_id, interaction.user, reason)
         else:
             order = await self.db.get_vip_order(ref_id)
             if order is None:
                 ok, msg = False, "ไม่พบคำสั่งซื้อนี้"
+            elif not await self.db.claim(
+                "vip_orders", ref_id, ["AWAITING_PAYMENT", "SLIP_PENDING"], status="CANCELLED"
+            ):
+                ok, msg = False, "คำสั่งซื้อนี้ถูกดำเนินการไปแล้ว (ยืนยัน/ยกเลิกแล้ว)"
             else:
-                await self.db.update_vip_order(ref_id, status="CANCELLED")
-                await self.db.clear_pending_slip(order["customer_id"])
-                note = discord.Embed(
-                    title="❌ คำสั่งซื้อ VIP ถูกยกเลิก",
-                    description="แอดมินยกเลิกรายการนี้ หากมีข้อสงสัยติดต่อแอดมินได้เลยค่ะ",
-                    color=COLOR_DANGER,
+                await self.release_pending_slip(order["customer_id"], "VIP", ref_id)
+                await self.clear_stale_meta("VIP", ref_id)
+                await send_dm(
+                    self.bot,
+                    order["customer_id"],
+                    embed=dm_embed(
+                        "❌ คำสั่งซื้อ VIP ถูกยกเลิก",
+                        [("💎", "คำสั่งซื้อ", f"`V#{ref_id}`"), *([("📝", "เหตุผล", reason)] if reason else [])],
+                        note="หากมีข้อสงสัย พิมพ์ถามแอดมินใน DM นี้ได้เลยค่ะ",
+                        color=COLOR_DANGER,
+                    ),
                 )
-                if reason:
-                    note.add_field(name="เหตุผล", value=reason, inline=False)
-                await send_dm(self.bot, order["customer_id"], embed=note)
                 reason_suffix = f"\nเหตุผล: {reason}" if reason else ""
                 ok, msg = True, (
                     f"ยกเลิกคำสั่งซื้อ VIP `#{ref_id}` แล้ว โดย {interaction.user.mention}{reason_suffix}"
@@ -384,7 +445,7 @@ class PaymentsCog(commands.Cog):
             return
         embed = message.embeds[0] if message.embeds else discord.Embed()
         embed.color = color
-        embed.add_field(name="ผลการตรวจสอบ", value=text, inline=False)
+        embed.add_field(name="📋 ผลการตรวจสอบ", value=text, inline=False)
         await message.edit(embed=embed, view=None)
 
     # ------------------------------------------------------------ สถานะบิล
@@ -397,46 +458,48 @@ class PaymentsCog(commands.Cog):
         if job["status"] == "CANCELLED":
             return False, "บิลนี้ถูกยกเลิกไปแล้ว"
 
-        await self.db.update_job(job_id, status="PAID", paid_at=to_iso(now_utc()))
-        await self.db.clear_pending_slip(job["customer_id"])
+        # เปลี่ยนสถานะแบบมีเงื่อนไข — แอดมิน 2 คนกดพร้อมกัน จะมีแค่คนเดียวที่ผ่าน (กัน DM/Sheets ซ้ำ)
+        if not await self.db.claim_job(job_id, OPEN_BILL, status="PAID", paid_at=to_iso(now_utc())):
+            return False, "บิลนี้ถูกดำเนินการไปแล้ว (ชำระแล้ว/ยกเลิกแล้ว)"
+        await self.release_pending_slip(job["customer_id"], "JOB", job_id)
+        await self.clear_job_meta(job_id)
         job = await self.db.get_job(job_id)
 
         free = job["total_price"] <= 0
-        await send_dm(
-            self.bot,
-            job["customer_id"],
-            embed=job_embed(
-                self.cfg, job, title="✅ ยืนยันนัดแล้ว" if free else "✅ ชำระเงินสำเร็จ", color=COLOR_OK
-            ),
+        paid_embed = job_embed(
+            self.cfg, job, title="✅ ยืนยันนัดแล้ว" if free else "✅ ชำระเงินสำเร็จ ขอบคุณค่ะ 💜", color=COLOR_OK
         )
+        paid_embed.set_footer(text="บอทจะแจ้งเตือนก่อนถึงเวลาและก่อนหมดเวลาให้อัตโนมัติ")
+        await send_dm(self.bot, job["customer_id"], embed=paid_embed)
         for sid, share in job_shares(job).items():
             await send_dm(
                 self.bot,
                 sid,
-                embed=discord.Embed(
-                    title="👍 ลูกค้ายืนยันนัดแล้ว (ใช้สิทธิ์ฟรี)" if free else "💰 ลูกค้าชำระเงินแล้ว",
-                    description=(
-                        f"บิล `#{job_id}` ยอด {money(job['total_price'])}\n"
-                        f"ส่วนแบ่งของคุณ: **{money(share)}**"
-                    ),
+                embed=dm_embed(
+                    "👍 ลูกค้ายืนยันนัดแล้ว (ใช้สิทธิ์ฟรี)" if free else "💰 ลูกค้าชำระเงินแล้ว",
+                    [
+                        ("🧾", "บิล", f"`#{job_id}`"),
+                        ("💵", "ยอดบิล", money(job["total_price"])),
+                        ("💜", "ส่วนแบ่งของคุณ", f"**{money(share)}**"),
+                    ],
                     color=COLOR_OK,
                 ),
             )
 
         await self.log_job_to_sheet(job)
-        return True, f"ยืนยันสลิปแล้ว โดย {admin.mention} — บิล `#{job_id}` สถานะ **PAID**"
+        return True, f"ยืนยันสลิปแล้ว โดย {admin.mention} · บิล `#{job_id}` สถานะ **ชำระแล้ว**"
 
-    async def cancel_job(
-        self, job_id: int, admin: discord.abc.User, reason: str | None = None
-    ) -> tuple[bool, str]:
-        job = await self.db.get_job(job_id)
-        if job is None:
-            return False, "ไม่พบบิลนี้ในระบบ"
-        if job["status"] == "CANCELLED":
-            return False, "บิลนี้ถูกยกเลิกไปแล้ว"
+    async def cancel_core(self, job: dict, from_statuses: list[str]) -> bool:
+        """งานยกเลิกบิลที่ทุกทางต้องทำเหมือนกัน (แอดมินยกเลิก / พนักงานปฏิเสธ / หมดเวลาจ่าย)
 
-        await self.db.update_job(job_id, status="CANCELLED", cancelled_at=to_iso(now_utc()))
-        await self.db.clear_pending_slip(job["customer_id"])
+        เปลี่ยนสถานะแบบมีเงื่อนไข → ปลดช่องรอสลิป → คืนสิทธิ์ฟรี → ถอนเวลาต่อออกจากบิลแม่
+        → ลบตัวกันแจ้งเตือนซ้ำ · คืน False ถ้ามีคนดำเนินการบิลนี้ไปก่อนแล้ว
+        (ส่วนการแจ้งเตือนแต่ละทางต่างกัน ให้ผู้เรียกทำเอง)
+        """
+        job_id = job["id"]
+        if not await self.db.claim_job(job_id, from_statuses, status="CANCELLED", cancelled_at=to_iso(now_utc())):
+            return False
+        await self.release_pending_slip(job["customer_id"], "JOB", job_id)
 
         # คืนสิทธิ์ฟรีที่เคยล็อกไว้ตอนเปิดบิล (ถ้ามี)
         if job.get("quota_services") and job.get("quota_cycle"):
@@ -452,22 +515,80 @@ class PaymentsCog(commands.Cog):
                     end_time=to_iso(new_end),
                     duration_minutes=max(parent["duration_minutes"] - job["duration_minutes"], 0),
                 )
+        await self.clear_job_meta(job_id)
+        return True
 
-        note = discord.Embed(
-            title="❌ บิลถูกยกเลิก",
-            description=f"บิล `#{job_id}` ถูกยกเลิกโดยแอดมิน ยอดเงินจะไม่ถูกบันทึกลงบัญชีค่ะ",
+    async def clear_stale_meta(self, kind: str, ref_id: int) -> None:
+        """ลบตัวกันแจ้งเตือน "สลิปค้างตรวจ" ของรายการที่จบแล้ว"""
+        await self.db.delete_meta(f"stale:slipseen:{kind}:{ref_id}", f"stale:slip:{kind}:{ref_id}")
+
+    async def clear_job_meta(self, job_id: int) -> None:
+        """ลบตัวกันแจ้งเตือนซ้ำของบิลที่จบแล้ว (ไม่ให้ตาราง meta โตขึ้นเรื่อยๆ)"""
+        await self.clear_stale_meta("JOB", job_id)
+        await self.db.delete_meta(f"stale:staff:{job_id}", f"stale:pay:{job_id}", f"stale:ack:{job_id}")
+
+    async def purge_finished_meta(self) -> int:
+        """เก็บกวาดตัวกันแจ้งเตือนของบิล/VIP/โดเนทที่จบไปแล้ว (ค้างจากเวอร์ชันก่อน)"""
+        removed = 0
+        ref = "CAST(substr(key, length(rtrim(key, '0123456789')) + 1) AS INTEGER)"
+        for pattern, table, done in (
+            ("stale:slip%:JOB:%", "jobs", "'PAID','COMPLETED','CANCELLED'"),
+            ("stale:staff:%", "jobs", "'PAID','COMPLETED','CANCELLED'"),
+            ("stale:pay:%", "jobs", "'PAID','COMPLETED','CANCELLED'"),
+            ("stale:ack:%", "jobs", "'PAID','COMPLETED','CANCELLED'"),
+            ("stale:slip%:VIP:%", "vip_orders", "'ACTIVE','EXPIRED','CANCELLED'"),
+            ("stale:slip%:DON:%", "donations", "'PAID','CANCELLED'"),
+        ):
+            removed += await self.db.execute_count(
+                f"DELETE FROM meta WHERE key LIKE ? AND {ref} IN (SELECT id FROM {table} WHERE status IN ({done}))",
+                (pattern,),
+            )
+        return removed
+
+    async def cancel_job(
+        self,
+        job_id: int,
+        admin: discord.abc.User,
+        reason: str | None = None,
+        *,
+        from_statuses: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        job = await self.db.get_job(job_id)
+        if job is None:
+            return False, "ไม่พบบิลนี้ในระบบ"
+        if job["status"] == "CANCELLED":
+            return False, "บิลนี้ถูกยกเลิกไปแล้ว"
+        allowed = from_statuses or [*OPEN_BILL, "PAID", "COMPLETED"]
+        if job["status"] not in allowed:
+            return False, "บิลนี้ถูกดำเนินการไปแล้ว ยกเลิกจากตรงนี้ไม่ได้ (ถ้าต้องการยกเลิกจริงใช้ ❌ ยกเลิกบิล)"
+        if not await self.cancel_core(job, allowed):
+            return False, "บิลนี้ถูกดำเนินการไปแล้ว"
+
+        note = dm_embed(
+            "❌ บิลถูกยกเลิก",
+            [("🧾", "บิล", f"`#{job_id}`"), *([("📝", "เหตุผล", reason)] if reason else [])],
+            note="ยอดเงินจะไม่ถูกบันทึกลงบัญชีค่ะ",
             color=COLOR_DANGER,
         )
-        if reason:
-            note.add_field(name="เหตุผล", value=reason, inline=False)
-        for cid in job_customer_ids(job):
-            await send_dm(self.bot, cid, embed=note)
-        for sid in job_staff_ids(job):
-            await send_dm(self.bot, sid, embed=note)
+        # บิลที่พนักงานยังไม่กดรับ ลูกค้ายังไม่เคยได้รับแจ้ง — ไม่ต้อง DM ให้งง
+        customers = [] if job["status"] == "PENDING_STAFF" else job_customer_ids(job)
+        for uid in [*customers, *job_staff_ids(job)]:
+            await send_dm(self.bot, uid, embed=note)
+
+        # ยกเลิกบิลแม่ = ยกเลิกบิลต่อเวลาที่ยังไม่จ่ายด้วย (ไม่งั้นลูกค้ายังถูกเก็บเงินค่าต่อเวลา)
+        extra = ""
+        if job["job_type"] == "NORMAL":
+            for child in await self.db.child_jobs(job_id, [*OPEN_BILL, "PAID", "COMPLETED"]):
+                if child["status"] in ("PAID", "COMPLETED"):
+                    extra += f"\n⚠️ บิลต่อเวลา `#{child['id']}` ชำระแล้ว ตรวจสอบ/ยกเลิกแยกเองถ้าต้องคืนเงิน"
+                    continue
+                ok, _ = await self.cancel_job(child["id"], admin, f"ยกเลิกตามบิลหลัก #{job_id}")
+                if ok:
+                    extra += f"\nยกเลิกบิลต่อเวลา `#{child['id']}` ด้วย"
 
         sheet_note = await self.remove_job_from_sheet(job)
         reason_suffix = f"\nเหตุผล: {reason}" if reason else ""
-        return True, f"ยกเลิกบิล `#{job_id}` แล้ว โดย {admin.mention}\n{sheet_note}{reason_suffix}"
+        return True, f"ยกเลิกบิล `#{job_id}` แล้ว โดย {admin.mention}\n{sheet_note}{reason_suffix}{extra}"
 
     async def remove_job_from_sheet(self, job: dict) -> str:
         """ลบแถวของบิลที่ถูกยกเลิกออกจาก Google Sheets — คืนข้อความบอกผล"""
@@ -487,28 +608,122 @@ class PaymentsCog(commands.Cog):
             return f"(ไม่เจอแถวบิล `#{job['id']}` ในชีต อาจถูกลบไปแล้ว)"
         return f"🗑️ ลบแถวบิล `#{job['id']}` ออกจาก Google Sheets แล้ว"
 
-    async def reject_job_by_staff(self, job: dict, staff: discord.abc.User, reason: str) -> None:
-        """พนักงานปฏิเสธงานเพราะแอดมินคีย์บิลผิด — ยกเลิกบิลเงียบๆ (ลูกค้ายังไม่เคยรู้เรื่องบิลนี้)"""
-        await self.db.update_job(job["id"], status="CANCELLED", cancelled_at=to_iso(now_utc()))
+    async def reject_job_by_staff(self, job: dict, staff: discord.abc.User, reason: str) -> bool:
+        """พนักงานปฏิเสธงาน — ยกเลิกบิลเงียบๆ (ลูกค้ายังไม่เคยรู้เรื่องบิลนี้) · False ถ้าบิลไม่ได้รอรับงานแล้ว"""
+        if not await self.cancel_core(job, ["PENDING_STAFF"]):
+            return False
 
-        if job.get("quota_services") and job.get("quota_cycle"):
-            await release_quota_for_job(
-                self.db, job["customer_id"], job["quota_services"], job["quota_cycle"]
-            )
+        for sid in job_staff_ids(job):
+            if sid != staff.id:
+                await send_dm(
+                    self.bot,
+                    sid,
+                    embed=dm_embed(
+                        "❌ บิลถูกยกเลิก",
+                        [("🧾", "บิล", f"`#{job['id']}`")],
+                        note="มีพนักงานในทีมไม่สะดวกรับงานนี้ รีเซปชั่นจะเปิดบิลใหม่ให้ถ้าจำเป็นค่ะ",
+                        color=COLOR_DANGER,
+                    ),
+                )
 
-        reason_text = f"\nเหตุผล: {reason}" if reason else ""
         await self.notify_admin(
-            embed=discord.Embed(
-                title="❌ พนักงานปฏิเสธงาน (คีย์บิลผิด)",
-                description=(
-                    f"บิล `#{job['id']}` ถูก {staff.mention} ปฏิเสธ{reason_text}\n"
-                    f"ลูกค้า: <@{job['customer_id']}> · บริการ: {self.cfg.service_names(job['services'])}\n"
-                    "เช็กแล้วเปิดบิลใหม่อีกครั้งนะคะ"
-                ),
+            embed=dm_embed(
+                "❌ พนักงานปฏิเสธงาน",
+                [
+                    ("🧾", "บิล", f"`#{job['id']}`"),
+                    ("💃", "ปฏิเสธโดย", staff.mention),
+                    *([("📝", "เหตุผล", reason)] if reason else []),
+                    ("👤", "ลูกค้า", f"<@{job['customer_id']}>"),
+                    ("🛎️", "บริการ", self.cfg.service_names(job["services"])),
+                ],
+                note="เช็กแล้วเปิดบิลใหม่ให้ถูกต้อง หรือเปลี่ยนพนักงานค่ะ",
                 color=COLOR_DANGER,
             )
         )
+        return True
 
+    # -------------------------------------------------- บิลค้าง (เรียกจากลูป)
+    async def _once(self, key: str) -> bool:
+        """คืน True ครั้งแรกที่เจอ key นี้ (กันแจ้งเตือนซ้ำทุกรอบลูป)"""
+        if await self.db.get_meta(key):
+            return False
+        await self.db.set_meta(key, to_iso(now_utc()))
+        return True
+
+    async def check_stale_bills(self) -> None:
+        """จัดการบิลที่ค้าง (ตั้งนาทีได้ที่ ⚙️ ตั้งค่าร้าน · 0 = ปิดข้อนั้น)
+
+        - พนักงานยังไม่กดรับงาน → เตือนพนักงานที่ยังไม่กด + แจ้งรีเซปชั่น 1 ครั้ง
+        - ลูกค้ายังไม่ส่งสลิป → DM เตือน 1 ครั้ง แล้วยกเลิกอัตโนมัติเมื่อเลยกำหนด
+          (กำหนด = รับงาน + payment_cancel_minutes แต่ไม่ก่อนเวลาเริ่มงาน เผื่อจองล่วงหน้า)
+        - บิล 0 บาท (ใช้สิทธิ์ฟรี) ไม่มีเงินให้ทวง → เตือนให้กดรับทราบ และแจ้งรีเซปชั่น ไม่ยกเลิกให้
+        (สลิปค้างตรวจ ดูที่ SchedulerCog.check_stale_slips)
+        """
+        now = now_utc()
+        staff_wait = dt.timedelta(minutes=self.cfg.staff_accept_minutes)
+        pay_remind = dt.timedelta(minutes=self.cfg.payment_remind_minutes)
+        pay_cancel = dt.timedelta(minutes=self.cfg.payment_cancel_minutes)
+
+        for job in await self.db.jobs_by_status(["PENDING_STAFF", "ACCEPTED"]):
+            jid = job["id"]
+            if job["status"] == "PENDING_STAFF":
+                if not staff_wait or now - from_iso(job["created_at"]) < staff_wait:
+                    continue
+                if not await self._once(f"stale:staff:{jid}"):
+                    continue
+                waiting = [s for s in job_staff_ids(job) if s not in job["accepted_by"]]
+                for sid in waiting:
+                    await send_dm(
+                        self.bot,
+                        sid,
+                        embed=dm_embed(
+                            "⏳ มีงานรอคุณกดรับ",
+                            [("🧾", "บิล", f"`#{jid}`"), ("🕒", "เริ่ม", f"<t:{int(from_iso(job['start_time']).timestamp())}:t>")],
+                            note="เลื่อนขึ้นไปที่ข้อความ 🔔 มีงานใหม่ แล้วกด **รับงาน** หรือ **ปฏิเสธงาน** นะคะ",
+                            color=COLOR_WARN,
+                        ),
+                    )
+                await self.notify_admin_text(
+                    f"⏳ บิล `#{jid}` รอ {' '.join(f'<@{s}>' for s in waiting)} กดรับงานเกิน {_minutes(staff_wait)} นาทีแล้ว "
+                    "ทักพนักงาน หรือกด ❌ ยกเลิกบิล แล้วเปิดใหม่"
+                )
+                continue
+
+            # ACCEPTED = ลูกค้ายังไม่ได้ยืนยันส่งสลิป (รวมกรณีอัปรูปแล้วแต่ไม่กดยืนยัน)
+            accepted = from_iso(job.get("accepted_at") or job["created_at"])
+            waited = now - accepted
+            if job["total_price"] <= 0:
+                if pay_remind and waited >= pay_remind and await self._once(f"stale:ack:{jid}"):
+                    await self._send_free_job_ack(job)
+                    await self.notify_admin_text(
+                        f"👍 บิล `#{jid}` (ยอด 0 บาท) <@{job['customer_id']}> ยังไม่กดรับทราบนัด บอทส่งปุ่มให้ใหม่แล้ว "
+                        "— กด ✅ ยืนยันชำระเงิน แทนลูกค้าได้",
+                        topic="slip",
+                    )
+                continue
+
+            deadline = max(accepted + pay_cancel, from_iso(job["start_time"])) if pay_cancel else None
+            if deadline is not None and now >= deadline:
+                ok, _ = await self.cancel_job(
+                    jid, self.bot.user, "ไม่ได้ชำระเงินภายในเวลาที่กำหนด", from_statuses=["ACCEPTED"]
+                )
+                if ok:
+                    await self.notify_admin_text(
+                        f"⌛ ยกเลิกบิล `#{jid}` อัตโนมัติ <@{job['customer_id']}> ไม่ได้ส่งสลิปตามกำหนด", topic="slip"
+                    )
+            elif pay_remind and waited >= pay_remind and await self._once(f"stale:pay:{jid}"):
+                rows = [("🧾", "บิล", f"`#{jid}`"), ("💰", "ยอด", f"**{money(job['total_price'])}**")]
+                note = "ส่งภาพสลิปใน DM นี้ แล้วกด **ยืนยันส่งสลิป** ได้เลยค่ะ"
+                if deadline is not None:
+                    rows.append(("⏳", "ชำระภายใน", f"<t:{int(deadline.timestamp())}:t>"))
+                    note += " เลยเวลาแล้วระบบจะยกเลิกบิลให้อัตโนมัติ"
+                await send_dm(
+                    self.bot,
+                    job["customer_id"],
+                    embed=dm_embed("💳 อย่าลืมชำระเงินนะคะ", rows, note=note, color=COLOR_GOLD),
+                )
+
+    # ----------------------------------------------------- Google Sheets
     # ----------------------------------------------------- Google Sheets
     def _sheet_place(self, paid_iso: str | None) -> tuple[str, str, dt.datetime]:
         """(ชื่อแท็บเดือน, ชื่อรอบ, เวลาชำระแบบเวลาไทย) ของรายการที่ชำระตอนนั้น"""
@@ -563,6 +778,10 @@ class PaymentsCog(commands.Cog):
             ok = await self.bot.sheets.append_job_row(title, extra) and ok
         if ok:
             await self.db.update_job(job["id"], sheet_logged=1)
+        # มีคนกดยกเลิกบิลระหว่างที่กำลังลงชีต → ตอนนั้นยังไม่มีแถวให้ลบ ต้องลบตรงนี้ ไม่งั้นยอดในชีตเกิน
+        latest = await self.db.get_job(job["id"])
+        if latest is not None and latest["status"] == "CANCELLED":
+            await self.remove_job_from_sheet({**latest, "sheet_logged": 1})
 
     async def log_vip_to_sheet(self, order: dict) -> bool:
         """ลงการขาย VIP ในแท็บบัญชี 1 แถว (เลขที่ V#…) — มีพนักงานแนะนำ = ได้ค่าคอม ที่เหลือเข้าร้าน"""

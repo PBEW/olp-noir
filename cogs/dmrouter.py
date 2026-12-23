@@ -6,7 +6,7 @@ import logging
 import discord
 from discord.ext import commands
 
-from core.embeds import COLOR_INFO
+from core.embeds import COLOR_INFO, dm_embed
 
 log = logging.getLogger("olp.dm")
 
@@ -44,9 +44,10 @@ class DMRouterCog(commands.Cog):
         # 3) ไม่มีบริบท — แนะนำวิธีใช้งาน
         if pending is not None:
             await message.reply(
-                embed=discord.Embed(
-                    title="📎 รอภาพสลิป",
-                    description="ส่ง **รูปสลิปโอนเงิน** มาในนี้ แล้วกดปุ่มยืนยันนะคะ",
+                embed=dm_embed(
+                    "📎 รอภาพสลิป",
+                    lead="ส่ง **รูปสลิปโอนเงิน** มาในนี้ได้เลยค่ะ",
+                    note="ส่งรูปแล้วกด **ยืนยันส่งสลิป** เพื่อส่งให้แอดมินตรวจ",
                     color=COLOR_INFO,
                 )
             )
@@ -54,12 +55,10 @@ class DMRouterCog(commands.Cog):
 
         if message.content.strip():
             await message.reply(
-                embed=discord.Embed(
-                    title="🤖 OLP-Noir",
-                    description=(
-                        "ตอนนี้ยังไม่มีรายการที่กำลังดำเนินอยู่ค่ะ\n"
-                        "ถ้าต้องการอะไร กดปุ่มที่แผงบริการในเซิร์ฟเวอร์ได้เลยนะคะ"
-                    ),
+                embed=dm_embed(
+                    f"🤖 {self.cfg.shop_name}",
+                    lead="ตอนนี้ยังไม่มีรายการที่กำลังดำเนินอยู่ค่ะ",
+                    note="กดปุ่มที่แผงบริการในเซิร์ฟเวอร์เพื่อเริ่มรายการใหม่ เช่น 💬 สอบถามเจ้าหน้าที่",
                     color=COLOR_INFO,
                 )
             )
