@@ -37,6 +37,7 @@ from core.utils import (
     NOT_RECEPTION,
     TimeParseError,
     discord_ts,
+    display_name,
     fmt_time,
     from_iso,
     is_reception,
@@ -228,7 +229,7 @@ class BillDetailModal(discord.ui.Modal):
 class OpenBillWizard(discord.ui.View):
     """แผงเลือกข้อมูลเปิดบิลแบบขั้นตอนเดียว (ephemeral)
 
-    - ลูกค้าหลายคน = บิลเดียว มีคนจ่าย 1 คน (กด 💳 คนจ่าย เพื่อสลับ) คิดค่าลูกค้าเพิ่มตามที่ตั้งในบริการ
+    - ลูกค้าหลายคน = บิลเดียว มีคนจ่าย 1 คน (กด 💳 คนจ่าย เพื่อเลือก) คิดค่าลูกค้าเพิ่มตามที่ตั้งในบริการ
     - พนักงานหลายคน = คิดค่าพนักงานเพิ่มตามที่ตั้งในบริการ และทุกคนต้องกดรับงานเอง
     - today = {staff_id: เวลาเข้างาน} ของคนที่กดเข้างานวันนี้
     - backfill = คีย์บิลย้อนหลัง (เลือกพนักงานได้ทุกคน ไม่ส่ง DM บันทึกเป็นชำระแล้ว)
@@ -391,12 +392,36 @@ class OpenBillWizard(discord.ui.View):
 
     @discord.ui.button(label="คนจ่าย", emoji="💳", style=discord.ButtonStyle.secondary, row=4, disabled=True)
     async def payer(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """กดวนเลือกว่าลูกค้าคนไหนเป็นคนจ่าย (ได้ QR / ใช้สิทธิ์ VIP ของคนนี้)"""
-        ids = self.customer_ids
-        if ids:
-            index = ids.index(self.payer_id) if self.payer_id in ids else -1
-            self.payer_id = ids[(index + 1) % len(ids)]
-        await self._refresh(interaction)
+        """เปิดรายชื่อลูกค้าให้เลือกคนจ่าย (คนนี้ได้ QR และใช้ราคา/สิทธิ์ VIP ของคนนี้)"""
+        if len(self.customers) < 2:
+            await self._refresh(interaction)
+            return
+        picker = PayerPicker(self, await self._payer_options())
+        await interaction.response.edit_message(embed=picker.embed(), view=picker)
+
+    async def _payer_options(self) -> list[discord.SelectOption]:
+        """ลูกค้าแต่ละคน + ระดับ VIP + ยอดที่ต้องจ่ายถ้าคนนี้เป็นคนจ่าย"""
+        now_local = dt.datetime.now(self.cfg.tz)
+        can_quote = self.service_keys and not validate_selection(
+            self.cfg, self.service_keys, len(self.staff_ids), len(self.customers)
+        )
+        options = []
+        for c in self.customers:
+            tier = await active_tier(self.cog.db, c.id, now_local)
+            info = self.cfg.vip_tier_name(tier) if tier else "ไม่มี VIP"
+            if can_quote:
+                quote = await self._quote(self.service_keys, tier, now_local, payer_id=c.id)
+                info += f" · ยอดบิล {money(quote.total_price)}"
+            options.append(
+                discord.SelectOption(
+                    label=c.display_name[:100],
+                    value=str(c.id),
+                    description=info[:100],
+                    emoji="💳" if c.id == self.payer_id else "👤",
+                    default=c.id == self.payer_id,
+                )
+            )
+        return options
 
     @discord.ui.button(
         label="กรอกเวลา & ยืนยันเปิดบิล", emoji="🧾", style=discord.ButtonStyle.primary, row=4
@@ -441,9 +466,11 @@ class OpenBillWizard(discord.ui.View):
             return problem
         return next((p for c in self.customers if (p := adult_problem(self.cfg, c, self.service_keys))), None)
 
-    async def _quote(self, service_keys: list[str], tier: str | None, now_local: dt.datetime):
+    async def _quote(
+        self, service_keys: list[str], tier: str | None, now_local: dt.datetime, *, payer_id: int | None = None
+    ):
         return await quote_services(
-            self.cfg, self.cog.db, service_keys, customer_id=self.payer_id, tier=tier, now_local=now_local,
+            self.cfg, self.cog.db, service_keys, customer_id=payer_id or self.payer_id, tier=tier, now_local=now_local,
             staff_count=max(len(self.staff_ids), 1), customer_count=max(len(self.customers), 1),
         )
 
@@ -471,7 +498,7 @@ class OpenBillWizard(discord.ui.View):
             name="👤 ลูกค้า" + (f" ({len(customers)} คน)" if many else ""),
             value="\n".join(
                 f"💳 <@{c}> (คนจ่าย)" if many and c == self.payer_id else f"<@{c}>" for c in customers
-            ) or "*ยังไม่เลือก*",
+            ) + ("\n-# กด 💳 ด้านล่างเพื่อเลือกคนจ่าย" if many else "") or "*ยังไม่เลือก*",
             inline=True,
         )
         embed.add_field(
@@ -643,6 +670,41 @@ class OpenBillWizard(discord.ui.View):
         await interaction.edit_original_response(embed=embed, view=None)
 
 
+class PayerPicker(discord.ui.View):
+    """หน้าเลือกคนจ่ายของบิลที่มีลูกค้าหลายคน — เลือกแล้วกลับไปหน้าเปิดบิลเดิม"""
+
+    def __init__(self, wizard: OpenBillWizard, options: list[discord.SelectOption]) -> None:
+        super().__init__(timeout=600)
+        self.wizard = wizard
+        self.payer_select = discord.ui.Select(placeholder="💳 เลือกคนจ่าย", options=options[:25], row=0)
+        self.payer_select.callback = self._on_payer
+        self.add_item(self.payer_select)
+
+    def embed(self) -> discord.Embed:
+        lines = [
+            f"{'💳' if o.default else '👤'} <@{o.value}>{' **(คนจ่ายตอนนี้)**' if o.default else ''}\n┗ {o.description}"
+            for o in self.payer_select.options
+        ]
+        embed = discord.Embed(
+            title="💳 ใครเป็นคนจ่ายบิลนี้", description="\n".join(lines)[:4000], color=COLOR_INFO
+        )
+        embed.set_footer(text="คนจ่ายได้ยอดและส่งสลิปทาง DM · ราคาและสิทธิ์ VIP คิดตามคนจ่าย")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.wizard.interaction_check(interaction)
+
+    async def _on_payer(self, interaction: discord.Interaction) -> None:
+        self.wizard.payer_id = int(self.payer_select.values[0])
+        self.stop()
+        await self.wizard._refresh(interaction)
+
+    @discord.ui.button(label="กลับ", emoji="⬅️", style=discord.ButtonStyle.secondary, row=1)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
+        await self.wizard._refresh(interaction)
+
+
 # ---------------------------------------------------------- Wizard ต่อเวลา
 class ExtendWizard(discord.ui.View):
     def __init__(self, cog: "ReceptionCog", opener: discord.Member, jobs: list[dict]) -> None:
@@ -652,6 +714,7 @@ class ExtendWizard(discord.ui.View):
         self.opener = opener
         self.jobs = {job["id"]: job for job in jobs[:25]}
         self.job_id: int | None = None
+        self.payer_id: int | None = None  # ค่าเริ่มต้น = คนจ่ายของบิลเดิม
         self.service_keys: list[str] = []
 
         self.job_select = discord.ui.Select(
@@ -671,6 +734,10 @@ class ExtendWizard(discord.ui.View):
         )
         self.service_select.callback = self._on_services
         self.add_item(self.service_select)
+
+        # โผล่เฉพาะตอนเลือกบิลที่มีลูกค้าหลายคน
+        self.payer_select = discord.ui.Select(placeholder="💳 เลือกคนจ่ายค่าต่อเวลา", row=2)
+        self.payer_select.callback = self._on_payer
 
     def _job_options(self) -> list[discord.SelectOption]:
         return [
@@ -704,6 +771,30 @@ class ExtendWizard(discord.ui.View):
     async def _on_job(self, interaction: discord.Interaction) -> None:
         self.job_id = int(self.job_select.values[0])
         self.job_select.options = self._job_options()
+        self.payer_id = self.jobs[self.job_id]["customer_id"]
+        await self._sync_payer_select(interaction)
+        await self._refresh(interaction)
+
+    async def _sync_payer_select(self, interaction: discord.Interaction) -> None:
+        customers = job_customer_ids(self.jobs[self.job_id])
+        self.remove_item(self.payer_select)
+        if len(customers) < 2:
+            return
+        guild = interaction.guild or self.cog.bot.get_guild(self.cfg.guild_id)
+        self.payer_select.options = [
+            discord.SelectOption(
+                label=(await display_name(self.cog.bot, guild, cid))[:100],
+                value=str(cid),
+                emoji="💳" if cid == self.payer_id else "👤",
+                default=cid == self.payer_id,
+            )
+            for cid in customers[:25]
+        ]
+        self.add_item(self.payer_select)
+
+    async def _on_payer(self, interaction: discord.Interaction) -> None:
+        self.payer_id = int(self.payer_select.values[0])
+        await self._sync_payer_select(interaction)
         await self._refresh(interaction)
 
     async def _on_services(self, interaction: discord.Interaction) -> None:
@@ -733,17 +824,19 @@ class ExtendWizard(discord.ui.View):
         embed.add_field(
             name=f"🧾 บิลเดิม `#{job['id']}`",
             value=(
-                f"👤 <@{job['customer_id']}>　💃 {job_staff_mentions(job)}\n"
+                f"👤 {' '.join(f'<@{c}>' for c in job_customer_ids(job))}　💃 {job_staff_mentions(job)}\n"
                 f"🛎️ {self.cfg.service_names(job['services'])}\n"
                 f"🔴 จบปัจจุบัน {discord_ts(from_iso(job['end_time']))}"
             ),
             inline=False,
         )
+        if len(job_customer_ids(job)) > 1:
+            embed.add_field(name="💳 คนจ่ายค่าต่อเวลา", value=f"<@{self.payer_id}>", inline=False)
         if self.service_keys:
             now_local = dt.datetime.now(self.cfg.tz)
-            tier = await active_tier(self.cog.db, job["customer_id"], now_local)
+            tier = await active_tier(self.cog.db, self.payer_id, now_local)
             quote = await quote_services(
-                self.cfg, self.cog.db, self.service_keys, customer_id=job["customer_id"], tier=tier,
+                self.cfg, self.cog.db, self.service_keys, customer_id=self.payer_id, tier=tier,
                 now_local=now_local, staff_count=len(job_staff_ids(job)), customer_count=len(job_customer_ids(job)),
             )
             new_end = from_iso(job["end_time"]) + dt.timedelta(minutes=quote.duration_minutes)
@@ -761,7 +854,7 @@ class ExtendWizard(discord.ui.View):
     async def _refresh(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(embed=await self.summary_embed(), view=self)
 
-    @discord.ui.button(label="ยืนยันต่อเวลา", emoji="✅", style=discord.ButtonStyle.primary, row=2)
+    @discord.ui.button(label="ยืนยันต่อเวลา", emoji="✅", style=discord.ButtonStyle.primary, row=3)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         problem = self._validate()
         if problem:
@@ -771,7 +864,7 @@ class ExtendWizard(discord.ui.View):
         self.stop()  # ปิดปุ่มก่อน await แรก — กดซ้ำเร็วๆ จะไม่เปิดบิลต่อเวลาซ้ำ
         await interaction.response.defer()
         extend_id = await self.cog.create_extend(
-            interaction.guild, interaction.user, self.job_id, self.service_keys
+            interaction.guild, interaction.user, self.job_id, self.service_keys, payer_id=self.payer_id
         )
         if extend_id is None:
             await interaction.edit_original_response(
@@ -908,7 +1001,7 @@ def reception_panel_embed(cfg, guild: discord.Guild | None) -> discord.Embed:
             ]),
             ("💡 ควรรู้", (
                 "• เลือกพนักงานได้หลายคน **ทุกคนต้องกดรับงานเอง** ถึงส่งยอดให้ลูกค้า\n"
-                "• ลูกค้าหลายคน = บิลเดียว กด 💳 เพื่อเปลี่ยนคนจ่าย\n"
+                "• ลูกค้าหลายคน = บิลเดียว กด 💳 เลือกคนจ่ายจากรายชื่อได้ (ตอนต่อเวลาก็เลือกได้)\n"
                 "• Drink Shot กรอกจำนวนช็อตตอนยืนยัน\n"
                 "• สลิปรอตรวจและตั๋วลูกค้าเด้งเข้าห้องให้เอง กดที่ข้อความนั้นได้เลย"
             )),
@@ -1189,22 +1282,30 @@ class ReceptionCog(commands.Cog):
         opener: discord.abc.User,
         parent_id: int,
         service_keys: list[str],
+        *,
+        payer_id: int | None = None,
     ) -> int | None:
-        """เปิดบิลต่อเวลา — คืน None ถ้าบิลเดิมจบ/ถูกยกเลิกไปแล้วระหว่างที่เปิดหน้าต่อเวลาค้างไว้"""
+        """เปิดบิลต่อเวลา — คืน None ถ้าบิลเดิมจบ/ถูกยกเลิกไปแล้วระหว่างที่เปิดหน้าต่อเวลาค้างไว้
+
+        payer_id = ลูกค้าในบิลเดิมที่จะจ่ายค่าต่อเวลา (ไม่ระบุ = คนจ่ายเดิม)
+        """
         parent = await self.db.get_job(parent_id)
         if parent is None or parent["status"] not in ("ACCEPTED", "SLIP_PENDING", "PAID"):
             return None
+        customers = job_customer_ids(parent)
+        payer = payer_id if payer_id in customers else parent["customer_id"]
+        others = [c for c in customers if c != payer]
         now_local = dt.datetime.now(self.cfg.tz)
-        tier = await active_tier(self.db, parent["customer_id"], now_local)
+        tier = await active_tier(self.db, payer, now_local)
         quote = await quote_services(
             self.cfg,
             self.db,
             service_keys,
-            customer_id=parent["customer_id"],
+            customer_id=payer,
             tier=tier,
             now_local=now_local,
             staff_count=len(job_staff_ids(parent)),
-            customer_count=len(job_customer_ids(parent)),
+            customer_count=len(customers),
         )
         shares, shop_share = split_quote_multi(self.cfg, job_staff_ids(parent), quote)
         staff_share = round(sum(shares.values()), 2)
@@ -1217,10 +1318,10 @@ class ReceptionCog(commands.Cog):
             guild_id=guild.id,
             job_type="EXTEND",
             parent_job_id=parent_id,
-            customer_id=parent["customer_id"],
+            customer_id=payer,
             staff_id=parent["staff_id"],
             staff_shares=json.dumps({str(k): v for k, v in shares.items()}) if len(shares) > 1 else None,
-            co_customers=parent.get("co_customers"),
+            co_customers=json.dumps(others) if others else None,
             services=service_keys,
             room=parent.get("room"),
             note=f"ต่อเวลาจากบิล #{parent_id}",
@@ -1238,7 +1339,7 @@ class ReceptionCog(commands.Cog):
             created_at=to_iso(now_utc()),
             accepted_at=to_iso(now_utc()),
         )
-        await reserve_quota_for_job(self.db, parent["customer_id"], quote, cycle)
+        await reserve_quota_for_job(self.db, payer, quote, cycle)
 
         # ขยายเวลาจบของบิลเดิม และรีเซ็ตแจ้งเตือนก่อนจบงานให้คำนวณใหม่
         await self.db.update_job(
